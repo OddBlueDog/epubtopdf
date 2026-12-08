@@ -20,6 +20,24 @@ export type ConversionTask = {
 };
 
 /**
+ * Equivalent of `Promise.withResolvers`, which is missing in Safari < 17.4, Firefox < 121 and
+ * Chrome < 119. Calling it there throws inside a React effect and unmounts the whole app.
+ */
+const createDeferred = <T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
+} => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
+/**
  * Runs one EPUB-to-PDF conversion in a dedicated worker. The worker is terminated when the task
  * settles or is cancelled, which frees all of its memory immediately.
  */
@@ -32,7 +50,7 @@ export const convertEpubInWorker = (
     type: "module",
     name: `epub-to-pdf:${file.name}`,
   });
-  const { promise, resolve, reject } = Promise.withResolvers<WorkerResult>();
+  const { promise, resolve, reject } = createDeferred<WorkerResult>();
 
   worker.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
     const message = event.data;
@@ -95,7 +113,7 @@ export const convertPdfInWorker = (
     type: "module",
     name: `pdf-to-epub:${file.name}`,
   });
-  const { promise, resolve, reject } = Promise.withResolvers<WorkerResult>();
+  const { promise, resolve, reject } = createDeferred<WorkerResult>();
 
   worker.addEventListener("message", (event: MessageEvent<PdfToEpubWorkerResponse>) => {
     const message = event.data;
