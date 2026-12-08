@@ -1,3 +1,4 @@
+import { fc, test } from "@fast-check/vitest";
 import { describe, expect, it } from "vitest";
 
 import type { PdfTextItem } from "@/core/pdf-in/model";
@@ -93,5 +94,28 @@ describe("extractPageLines", () => {
       "Right row 5",
       "Right row 6",
     ]);
+  });
+
+  test.prop([
+    fc.array(
+      fc.record({
+        text: fc.constantFrom("alpha", "beta", "gamma", "delta"),
+        x: fc.integer({ min: 40, max: 180 }),
+        y: fc.integer({ min: 20, max: 700 }),
+        fontSize: fc.constantFrom(8, 12, 16, 22),
+      }),
+      { minLength: 1, maxLength: 60 },
+    ),
+  ])("groups lines monotonically by y and is invariant to input ordering", (specs) => {
+    const items = specs.map((s) =>
+      item(s.text, s.x, s.y, s.text.length * 6, { fontSize: s.fontSize }),
+    );
+    const lines = extractPageLines(items, 612, 0);
+    for (let i = 1; i < lines.length; i++) {
+      expect(lines[i]!.y).toBeGreaterThanOrEqual(lines[i - 1]!.y);
+    }
+    // Reversing input items must produce identical grouped line geometry and text.
+    const reversed = extractPageLines(items.toReversed(), 612, 0);
+    expect(reversed.map((l) => l.text)).toEqual(lines.map((l) => l.text));
   });
 });

@@ -1,16 +1,34 @@
 /**
  * Generates EPUB stylesheets for both fixed-layout (exact PDF replica) and reflowable modes.
  */
+import type { PdfFontMediaType } from "@/core/pdf-in/model";
 import type { EpubFontFamilyId, PdfToEpubSettings } from "@/core/pdf-to-epub-settings";
 import { effectiveReflowTextPercent } from "@/core/pdf-to-epub-settings";
+
+export type FixedStylesheetFont = {
+  readonly family: string;
+  /** Relative href from `styles/book.css`, e.g. `../fonts/pdf-f1.ttf`. */
+  readonly href: string;
+  readonly mediaType: PdfFontMediaType;
+};
 
 const FONT_STACKS: Readonly<Record<Exclude<EpubFontFamilyId, "reader">, string>> = {
   serif: 'Georgia, "Iowan Old Style", "Palatino Linotype", "Times New Roman", serif',
   sans: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
 };
 
-/** Fixed-layout CSS: zero margins, exact viewport fill, transparent selectable text & link layers. */
-export const buildFixedStylesheet = (): string => `html, body {
+const renderFontFaces = (fonts: readonly FixedStylesheetFont[]): string =>
+  fonts
+    .map((font) => {
+      const format = font.mediaType === "font/otf" ? "opentype" : "truetype";
+      return `@font-face {\n  font-family: "${font.family}";\n  src: url("${font.href}") format("${format}");\n}\n`;
+    })
+    .join("");
+
+/** Fixed-layout CSS: zero margins, exact viewport fill, vector/image & selectable text/link layers. */
+export const buildFixedStylesheet = (
+  fonts: readonly FixedStylesheetFont[] = [],
+): string => `${renderFontFaces(fonts)}html, body {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -25,7 +43,8 @@ export const buildFixedStylesheet = (): string => `html, body {
   overflow: hidden;
   background: #ffffff;
 }
-.page-img {
+.page-img,
+.page-vector {
   position: absolute;
   top: 0;
   left: 0;

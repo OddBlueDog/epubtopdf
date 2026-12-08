@@ -3,7 +3,7 @@ import { unzlibSync } from "fflate";
 import { describe, expect, it } from "vitest";
 
 import { isDirectlyEmbeddablePng, pngInfo, sniffImageFormat } from "@/core/images/image-format";
-import { crc32, encodeRgbPng } from "@/core/images/png-encoder";
+import { crc32, encodeGrayscalePng, encodeRgbPng } from "@/core/images/png-encoder";
 
 /** Pulls the (single) IDAT payload out of a PNG produced by the encoder. */
 const idatOf = (png: Uint8Array): Uint8Array => {
@@ -62,5 +62,98 @@ describe("encodeRgbPng", () => {
 
   it("rejects pixel buffers of the wrong size", () => {
     expect(() => encodeRgbPng(2, 2, new Uint8Array(3))).toThrow(RangeError);
+  });
+});
+
+const monochromeImage = fc
+  .record({ width: fc.integer({ min: 1, max: 25 }), height: fc.integer({ min: 1, max: 25 }) })
+  .chain(({ width, height }) =>
+    fc.uint8Array({ minLength: width * height, maxLength: width * height }).map((grays) => {
+      const rgba = new Uint8ClampedArray(width * height * 4);
+      for (let i = 0; i < grays.length; i++) {
+        const value = grays[i] ?? 0;
+        rgba[i * 4] = value;
+        rgba[i * 4 + 1] = value;
+        rgba[i * 4 + 2] = value;
+        rgba[i * 4 + 3] = 255;
+      }
+      return { width, height, grays, rgba };
+    }),
+  );
+
+describe("encodeGrayscalePng", () => {
+  test.prop([monochromeImage])(
+    "encodes 8-bit grayscale PNG losslessly for every monochrome pixel",
+    ({ width, height, grays, rgba }) => {
+      const png = encodeGrayscalePng(width, height, rgba, 8);
+      expect(sniffImageFormat(png)).toBe("png");
+      const info = pngInfo(png);
+      expect(info).toMatchObject({ width, height, colorType: 0, bitDepth: 8 });
+      expect(info !== undefined && isDirectlyEmbeddablePng(info)).toBe(true);
+
+      const raw = unzlibSync(idatOf(png));
+      const stride = width + 1;
+      expect(raw.length).toBe(stride * height);
+      for (let y = 0; y < height; y++) {
+        expect(raw[y * stride]).toBe(0);
+        for (let x = 0; x < width; x++) {
+          expect(raw[y * stride + 1 + x]).toBe(grays[y * width + x]);
+        }
+      }
+    },
+  );
+
+  test.prop([monochromeImage])(
+    "encodes 4-bit grayscale PNG with exact 16-level quantisation and odd/even width packing",
+    ({ width, height, grays, rgba }) => {
+      const png = encodeGrayscalePng(width, height, rgba, 4);
+      expect(sniffImageFormat(png)).toBe("png");
+      const info = pngInfo(png);
+      expect(info).toMatchObject({ width, height, colorType: 0, bitDepth: 4 });
+      expect(info !== undefined && isDirectlyEmbeddablePng(info)).toBe(true);
+
+      const raw = unzlibSync(idatOf(png));
+      const rowBytes = Math.ceil(width / 2);
+      const stride = rowBytes + 1;
+      expect(raw.length).toBe(stride * height);
+      for (let y = 0; y < height; y++) {
+        expect(raw[y * stride]).toBe(0);
+        for (let x = 0; x < width; x++) {
+          const packed = raw[y * stride + 1 + (x >> 1)] ?? 0;
+          const shift = (1 - (x & 1)) * 4;
+          const decodedNibble = (packed >> shift) & 0x0f;
+          expect(decodedNibble).toBe(Math.round((grays[y * width + x] ?? 0) / 17));
+        }
+      }
+    },
+  );
+
+  it("encodes a cropped pixel region identically to cropping before encoding", () => {
+    const width = 10;
+    const height = 8;
+    const rgba = new Uint8ClampedArray(width * height * 4).fill(255);
+    for (let y = 2; y < 6; y++) {
+      for (let x = 3; x < 8; x++) {
+        const shade = (y * 23 + x * 17) & 0xff;
+        const offset = (y * width + x) * 4;
+        rgba[offset] = shade;
+        rgba[offset + 1] = shade;
+        rgba[offset + 2] = shade;
+      }
+    }
+    const region = { left: 3, top: 2, right: 8, bottom: 6 };
+    const regionPng = encodeGrayscalePng(width, height, rgba, 4, region);
+    expect(pngInfo(regionPng)).toMatchObject({ width: 5, height: 4, colorType: 0, bitDepth: 4 });
+
+    const croppedRgba = new Uint8ClampedArray(5 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      const srcStart = ((2 + y) * width + 3) * 4;
+      croppedRgba.set(rgba.subarray(srcStart, srcStart + 5 * 4), y * 5 * 4);
+    }
+    expect(regionPng).toEqual(encodeGrayscalePng(5, 4, croppedRgba, 4));
+  });
+
+  it("rejects mismatched RGBA buffer lengths", () => {
+    expect(() => encodeGrayscalePng(3, 3, new Uint8Array(8), 4)).toThrow(RangeError);
   });
 });

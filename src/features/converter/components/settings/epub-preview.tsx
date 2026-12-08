@@ -3,6 +3,7 @@ import { memo } from "react";
 import type { PdfToEpubSettings } from "@/core/pdf-to-epub-settings";
 import {
   effectiveReflowTextPercent,
+  PAGE_IMAGE_FORMATS,
   PAGE_SPREADS,
   RENDER_RESOLUTIONS,
 } from "@/core/pdf-to-epub-settings";
@@ -174,6 +175,9 @@ const FixedPreview = ({ settings }: { readonly settings: PdfToEpubSettings }) =>
       </svg>
       <figcaption className="text-center text-xs text-muted-foreground">
         Fixed layout · {resolution.dpi} DPI · {PAGE_SPREADS[settings.spread].label}
+        {settings.pageFormat === "auto"
+          ? null
+          : ` · ${PAGE_IMAGE_FORMATS[settings.pageFormat].label}`}
         {settings.trimMargins ? " · trimmed" : null}
       </figcaption>
     </figure>

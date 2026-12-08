@@ -21,3 +21,6 @@ export const escapeXmlAttr = (value: string): string =>
 
 export const mediaTypeExtension = (mediaType: "image/jpeg" | "image/png"): "jpg" | "png" =>
   mediaType === "image/jpeg" ? "jpg" : "png";
+
+export const fontMediaTypeExtension = (mediaType: "font/ttf" | "font/otf"): "ttf" | "otf" =>
+  mediaType === "font/otf" ? "otf" : "ttf";

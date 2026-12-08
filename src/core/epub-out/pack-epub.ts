@@ -40,5 +40,14 @@ export const packEpub = (oebpsFiles: readonly EpubArchiveFile[]): Uint8Array<Arr
     entries[`OEBPS/${cleanPath}`] = [bytes, { level: shouldCompress ? 6 : 0 }];
   }
 
-  return new Uint8Array(zipSync(entries));
+  const packed = zipSync(entries);
+  if (
+    packed.buffer instanceof ArrayBuffer &&
+    packed.byteOffset === 0 &&
+    packed.byteLength === packed.buffer.byteLength
+  ) {
+    // Zero-copy view backed directly by zipSync's exact-size ArrayBuffer.
+    return new Uint8Array(packed.buffer);
+  }
+  return new Uint8Array(packed);
 };

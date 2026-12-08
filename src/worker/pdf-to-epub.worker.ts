@@ -42,6 +42,8 @@ const handle = async (request: PdfToEpubConvertRequest): Promise<void> => {
       pdf: new Uint8Array(request.pdf),
       fileName: request.fileName,
       settings: parsePdfToEpubSettings(request.settings),
+      // The worker exclusively owns the transferred ArrayBuffer, so PDF.js can skip cloning it.
+      transferOwnership: true,
       onProgress: reportProgress,
     });
     const epub = result.epub.buffer;

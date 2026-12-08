@@ -10,6 +10,7 @@ import { convertPdfToEpub } from "@/core/convert-pdf-to-epub";
 import { buildBookDocument } from "@/core/document/build-book";
 import { loadEpub } from "@/core/epub/load-epub";
 import { ConversionError } from "@/core/errors";
+import { pngInfo } from "@/core/images/image-format";
 import { DEFAULT_PDF_TO_EPUB_SETTINGS } from "@/core/pdf-to-epub-settings";
 import { buildPdf } from "@/test/pdf-builder";
 
@@ -201,5 +202,218 @@ describe("convertPdfToEpub", () => {
         settings: DEFAULT_PDF_TO_EPUB_SETTINGS,
       }),
     ).rejects.toBeInstanceOf(ConversionError);
+  });
+
+  it("renders interior text/vector pages as compact inline SVG in Auto mode while keeping cover page raster", async () => {
+    const sparsePdf = buildPdf({
+      title: "Vector Report",
+      pages: [
+        // Page 1 (cover — kept full-frame raster for EPUB library thumbnails)
+        {
+          width: 595,
+          height: 842,
+          texts: [{ text: "Page 1 / 3", x: 72, y: 760, fontSize: 14, font: "F1" }],
+        },
+        // Page 2 (interior vector page -> inline SVG with zero page bitmap bytes)
+        {
+          width: 595,
+          height: 842,
+          texts: [{ text: "Page 2 / 3", x: 72, y: 760, fontSize: 14, font: "F1" }],
+        },
+        // Page 3 (completely blank -> zero image bytes, zero SVG)
+        {
+          width: 595,
+          height: 842,
+          texts: [],
+        },
+      ],
+    });
+
+    const vectorEpub = await convertPdfToEpub({
+      pdf: sparsePdf,
+      fileName: "vector.pdf",
+      settings: {
+        ...DEFAULT_PDF_TO_EPUB_SETTINGS,
+        resolution: "standard",
+        optimizeFileSize: true,
+        pageFormat: "auto",
+        imageQuality: "balanced",
+      },
+    });
+    const rasterEpub = await convertPdfToEpub({
+      pdf: sparsePdf,
+      fileName: "vector.pdf",
+      settings: {
+        ...DEFAULT_PDF_TO_EPUB_SETTINGS,
+        resolution: "standard",
+        optimizeFileSize: false,
+        pageFormat: "png",
+        imageQuality: "original",
+      },
+    });
+
+    expect(vectorEpub.epub.byteLength).toBeLessThan(rasterEpub.epub.byteLength * 0.5);
+
+    const parsed = loadEpub(vectorEpub.epub);
+    expect(parsed.pkg.spine).toHaveLength(3);
+    expect(parsed.pkg.cover).toBeDefined();
+
+    const opf = parsed.archive.text("OEBPS/content.opf")!;
+    expect(opf).toContain(
+      'id="page-0002" href="pages/page-0002.xhtml" media-type="application/xhtml+xml" properties="svg"',
+    );
+
+    // Page 1 is a raster cover image; Page 2 is pure inline SVG; Page 3 is blank.
+    const page1Xhtml = parsed.archive.text("OEBPS/pages/page-0001.xhtml")!;
+    expect(page1Xhtml).toContain('class="page-img"');
+    const page2Xhtml = parsed.archive.text("OEBPS/pages/page-0002.xhtml")!;
+    expect(page2Xhtml).toContain('class="page-vector"');
+    expect(page2Xhtml).not.toContain("<img");
+    expect(parsed.archive.bytes("OEBPS/images/page-0002.png")).toBeUndefined();
+
+    const page3Xhtml = parsed.archive.text("OEBPS/pages/page-0003.xhtml")!;
+    expect(page3Xhtml).not.toContain("<img");
+    expect(page3Xhtml).not.toContain("<svg");
+  });
+
+  it("shrinks raster B&W pages via tight ink-box placement, grayscale PNG, blank omission and dedup", async () => {
+    const sparsePdf = buildPdf({
+      title: "Sparse Report",
+      pages: [
+        // Page 1 (cover — kept full-frame when includeCover is true)
+        {
+          width: 595,
+          height: 842,
+          texts: [{ text: "Page 1 / 5", x: 72, y: 760, fontSize: 14, font: "F1" }],
+        },
+        // Page 2 (unique sparse B&W interior page -> ink-boxed grayscale PNG)
+        {
+          width: 595,
+          height: 842,
+          texts: [{ text: "Page 2 / 5", x: 72, y: 760, fontSize: 14, font: "F1" }],
+        },
+        // Page 3 (completely blank -> zero image bytes, no <img>)
+        {
+          width: 595,
+          height: 842,
+          texts: [],
+        },
+        // Page 4 & 5 (identical B&W content -> deduplicated to share one PNG image)
+        {
+          width: 595,
+          height: 842,
+          texts: [{ text: "Repeated Template", x: 72, y: 760, fontSize: 14, font: "F1" }],
+        },
+        {
+          width: 595,
+          height: 842,
+          texts: [{ text: "Repeated Template", x: 72, y: 760, fontSize: 14, font: "F1" }],
+        },
+      ],
+    });
+
+    const optimized = await convertPdfToEpub({
+      pdf: sparsePdf,
+      fileName: "sparse.pdf",
+      settings: {
+        ...DEFAULT_PDF_TO_EPUB_SETTINGS,
+        resolution: "standard",
+        optimizeFileSize: true,
+        pageFormat: "png",
+        imageQuality: "balanced",
+      },
+    });
+
+    const unoptimized = await convertPdfToEpub({
+      pdf: sparsePdf,
+      fileName: "sparse.pdf",
+      settings: {
+        ...DEFAULT_PDF_TO_EPUB_SETTINGS,
+        resolution: "standard",
+        optimizeFileSize: false,
+        pageFormat: "png",
+        imageQuality: "original",
+      },
+    });
+
+    expect(optimized.epub.byteLength).toBeLessThan(unoptimized.epub.byteLength * 0.5);
+
+    const parsed = loadEpub(optimized.epub);
+    expect(parsed.pkg.spine).toHaveLength(5);
+    expect(parsed.pkg.cover).toBeDefined();
+
+    // Page 2 keeps the exact original 595×842 viewport while positioning a compact ink-box PNG.
+    const page2Xhtml = parsed.archive.text("OEBPS/pages/page-0002.xhtml")!;
+    expect(page2Xhtml).toContain('<meta name="viewport" content="width=595, height=842"/>');
+    expect(page2Xhtml).toContain('class="page-img"');
+    expect(page2Xhtml).toContain('style="left:');
+
+    const page2Png = parsed.archive.bytes("OEBPS/images/page-0002.png")!;
+    const page2Info = pngInfo(page2Png);
+    expect(page2Info).toMatchObject({ colorType: 0, bitDepth: 8 });
+    expect(page2Info!.height).toBeLessThan(200);
+
+    // Page 3 is blank -> no image file stored and no <img> element emitted.
+    const page3Xhtml = parsed.archive.text("OEBPS/pages/page-0003.xhtml")!;
+    expect(page3Xhtml).not.toContain("<img");
+    expect(parsed.archive.bytes("OEBPS/images/page-0003.png")).toBeUndefined();
+
+    // Pages 4 & 5 are identical -> page 5 reuses page 4's image file.
+    const page4Xhtml = parsed.archive.text("OEBPS/pages/page-0004.xhtml")!;
+    const page5Xhtml = parsed.archive.text("OEBPS/pages/page-0005.xhtml")!;
+    expect(page4Xhtml).toContain('src="../images/page-0004.png"');
+    expect(page5Xhtml).toContain('src="../images/page-0004.png"');
+    expect(parsed.archive.bytes("OEBPS/images/page-0005.png")).toBeUndefined();
+  });
+
+  it("splits header and footer bands across huge blank gaps and deduplicates identical footers in raster mode", async () => {
+    const headerFooterPdf = buildPdf({
+      title: "Header Footer Test",
+      pages: [
+        {
+          width: 595,
+          height: 842,
+          texts: [{ text: "Cover", x: 72, y: 760, fontSize: 16, font: "F1" }],
+        },
+        {
+          width: 595,
+          height: 842,
+          texts: [
+            { text: "Page 2 / 3", x: 72, y: 780, fontSize: 18, font: "F1" },
+            { text: "Shared Footer Text", x: 72, y: 40, fontSize: 12, font: "F1" },
+          ],
+        },
+        {
+          width: 595,
+          height: 842,
+          texts: [
+            { text: "Page 3 / 3", x: 72, y: 780, fontSize: 18, font: "F1" },
+            { text: "Shared Footer Text", x: 72, y: 40, fontSize: 12, font: "F1" },
+          ],
+        },
+      ],
+    });
+
+    const result = await convertPdfToEpub({
+      pdf: headerFooterPdf,
+      fileName: "header-footer.pdf",
+      settings: {
+        ...DEFAULT_PDF_TO_EPUB_SETTINGS,
+        resolution: "standard",
+        optimizeFileSize: true,
+        pageFormat: "png",
+        imageQuality: "balanced",
+      },
+    });
+
+    const parsed = loadEpub(result.epub);
+    const page2Xhtml = parsed.archive.text("OEBPS/pages/page-0002.xhtml")!;
+    const page3Xhtml = parsed.archive.text("OEBPS/pages/page-0003.xhtml")!;
+    // Page 2 splits into two compact bands (header + footer), and page 3 reuses page 2's footer band!
+    expect(page2Xhtml).toContain('src="../images/page-0002-1.png"');
+    expect(page2Xhtml).toContain('src="../images/page-0002-2.png"');
+    expect(page3Xhtml).toContain('src="../images/page-0003-1.png"');
+    expect(page3Xhtml).toContain('src="../images/page-0002-2.png"');
+    expect(parsed.archive.bytes("OEBPS/images/page-0003-2.png")).toBeUndefined();
   });
 });

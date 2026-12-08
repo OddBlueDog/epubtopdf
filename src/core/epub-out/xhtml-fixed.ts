@@ -1,9 +1,21 @@
 /**
  * Renders one fixed-layout (pre-paginated) EPUB 3 XHTML page:
- * exact PDF viewport + full-bleed rendered page image + optional selectable text & link overlays.
+ * exact PDF viewport + one or more full-bleed / ink-boxed page image layers + optional
+ * selectable text & link overlays.
  */
 import { escapeXmlAttr, escapeXmlText } from "@/core/epub-out/xml-writer";
+import type { ViewportRect } from "@/core/pdf-in/model";
 import type { OverlayLinkBox, OverlayTextSpan } from "@/core/pdf-in/text-overlay";
+
+export type FixedPageImageLayer = {
+  /** Relative href from `pages/page-XXXX.xhtml`, e.g. `../images/page-0001.png`. */
+  readonly href: string;
+  /**
+   * Viewport-local CSS placement when cropped to a tight ink box/band, or `undefined`
+   * for full-bleed (`width:100%;height:100%`).
+   */
+  readonly placement?: ViewportRect | undefined;
+};
 
 export type FixedPageXhtmlInput = {
   /** 1-based page number. */
@@ -14,14 +26,30 @@ export type FixedPageXhtmlInput = {
   readonly width: number;
   /** Exact viewport height in CSS pixels (PDF points). */
   readonly height: number;
-  /** Relative href from `pages/page-XXXX.xhtml` to the image asset, e.g. `../images/page-0001.jpg`. */
-  readonly imageHref: string;
+  /** Encoded image layers to composite onto the white page (empty for blank or vector pages). */
+  readonly images: readonly FixedPageImageLayer[];
+  /** Optional inline `<svg class="page-vector" ...>` rendered directly from PDF vector ops. */
+  readonly svgMarkup?: string | undefined;
   readonly stylesheetHref: string;
   readonly textSpans: readonly OverlayTextSpan[];
   readonly links: readonly OverlayLinkBox[];
   /** Maps a 0-based PDF target page index to a relative page filename (e.g. `page-0005.xhtml`). */
   readonly pageHref: (pageIndex: number) => string;
 };
+
+const roundPx = (value: number): number => Math.round(value * 100) / 100;
+
+const renderPageImages = (pageNumber: number, images: readonly FixedPageImageLayer[]): string =>
+  images
+    .map((layer, index) => {
+      const alt = index === 0 ? `Page ${pageNumber}` : "";
+      const styleAttr =
+        layer.placement === undefined
+          ? ""
+          : ` style="left:${roundPx(layer.placement.left)}px;top:${roundPx(layer.placement.top)}px;width:${roundPx(layer.placement.width)}px;height:${roundPx(layer.placement.height)}px"`;
+      return `\n    <img class="page-img" src="${escapeXmlAttr(layer.href)}" alt="${alt}"${styleAttr}/>`;
+    })
+    .join("");
 
 const renderTextSpan = (span: OverlayTextSpan): string => {
   const parts = [
@@ -52,7 +80,8 @@ export const renderFixedPageXhtml = ({
   language,
   width,
   height,
-  imageHref,
+  images,
+  svgMarkup,
   stylesheetHref,
   textSpans,
   links,
@@ -60,6 +89,9 @@ export const renderFixedPageXhtml = ({
 }: FixedPageXhtmlInput): string => {
   const vpW = Math.max(1, Math.round(width));
   const vpH = Math.max(1, Math.round(height));
+
+  const svgTag = svgMarkup === undefined ? "" : `\n    ${svgMarkup}`;
+  const imageTags = renderPageImages(pageNumber, images);
 
   const textLayer =
     textSpans.length === 0
@@ -81,8 +113,7 @@ export const renderFixedPageXhtml = ({
   <link rel="stylesheet" type="text/css" href="${escapeXmlAttr(stylesheetHref)}"/>
 </head>
 <body style="width:${vpW}px;height:${vpH}px">
-  <div class="page" style="width:${vpW}px;height:${vpH}px">
-    <img class="page-img" src="${escapeXmlAttr(imageHref)}" alt="Page ${pageNumber}"/>${textLayer}${linkLayer}
+  <div class="page" style="width:${vpW}px;height:${vpH}px">${svgTag}${imageTags}${textLayer}${linkLayer}
   </div>
 </body>
 </html>

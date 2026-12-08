@@ -69,16 +69,33 @@ class WorkerOffscreenCanvasFactory {
 const isBrowserWorker = (): boolean =>
   typeof document === "undefined" && typeof OffscreenCanvas !== "undefined";
 
+export type OpenPdfOptions = {
+  /**
+   * When `true`, passes `bytes` directly to PDF.js without cloning (use only when the caller
+   * exclusively owns the backing buffer, e.g. a transferred ArrayBuffer inside a worker).
+   */
+  readonly transferOwnership?: boolean;
+  /**
+   * When `true`, instructs PDF.js to retain sanitized OpenType/TrueType font binaries on
+   * `commonObjs` font objects so fixed-layout vector pages can embed them via `@font-face`.
+   */
+  readonly extractFonts?: boolean;
+};
+
 /** Opens a PDF byte buffer with CSP-safe, local-only PDF.js options. */
-export const openPdfDocument = (bytes: Uint8Array): PDFDocumentLoadingTask => {
+export const openPdfDocument = (
+  bytes: Uint8Array,
+  { transferOwnership = false, extractFonts = false }: OpenPdfOptions = {},
+): PDFDocumentLoadingTask => {
   ensurePdfWorkerHandler();
 
-  // Pass a copy so PDF.js cannot detach a caller-owned buffer.
+  const data = transferOwnership ? bytes : new Uint8Array(bytes);
   const baseParams: Record<string, unknown> = {
-    data: new Uint8Array(bytes),
+    data,
     useWasm: false,
     useWorkerFetch: false,
     verbosity: VerbosityLevel.ERRORS,
+    ...(extractFonts ? { fontExtraProperties: true } : {}),
   };
 
   if (isBrowserWorker()) {

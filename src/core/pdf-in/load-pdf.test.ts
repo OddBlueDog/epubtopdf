@@ -75,7 +75,7 @@ describe("loadPdf", () => {
     expect(page0.links).toHaveLength(2);
     expect(page0.links[0]?.target).toEqual({ kind: "external", url: "https://example.org/" });
     expect(page0.links[1]?.target).toEqual({ kind: "page", pageIndex: 1 });
-    expect(page0.rendered?.image.bytes.byteLength).toBeGreaterThan(100);
+    expect(page0.rendered?.images[0]?.image.bytes.byteLength).toBeGreaterThan(100);
   });
 
   it("trims outer white margins when trimMargins is enabled", async () => {
@@ -106,6 +106,59 @@ describe("loadPdf", () => {
     expect(viewport!.height).toBeLessThan(800);
     expect(viewport!.left).toBeGreaterThan(0);
     expect(viewport!.top).toBeGreaterThan(0);
+  });
+
+  it("skips text extraction when extractText is false and preserves order across concurrent reflowable pages", async () => {
+    const multiPagePdf = buildPdf({
+      pages: Array.from({ length: 8 }, (_, index) => ({
+        texts: [{ text: `Page ${index + 1} content`, x: 72, y: 720, fontSize: 12, font: "F1" }],
+      })),
+    });
+
+    const skippedText = await loadPdf(multiPagePdf, {
+      renderPages: false,
+      renderCoverPage: false,
+      renderScale: 1,
+      trimMargins: false,
+      trimPaddingPt: 0,
+      extractText: false,
+      extractFontStyles: false,
+      extractTextColors: false,
+      extractLinks: false,
+      extractEmbeddedImages: false,
+      imageQuality: IMAGE_QUALITIES.original,
+      preferJpegForPages: false,
+    });
+    expect(skippedText.pages).toHaveLength(8);
+    expect(skippedText.pages.every((page) => page.textItems.length === 0)).toBe(true);
+
+    const progress: number[] = [];
+    const concurrent = await loadPdf(multiPagePdf, {
+      renderPages: false,
+      renderCoverPage: false,
+      renderScale: 1,
+      trimMargins: false,
+      trimPaddingPt: 0,
+      extractLinks: false,
+      extractEmbeddedImages: false,
+      imageQuality: IMAGE_QUALITIES.original,
+      preferJpegForPages: false,
+      onProgress: (fraction) => {
+        progress.push(fraction);
+      },
+    });
+    expect(concurrent.pages.map((p) => p.textItems[0]?.text)).toEqual([
+      "Page 1 content",
+      "Page 2 content",
+      "Page 3 content",
+      "Page 4 content",
+      "Page 5 content",
+      "Page 6 content",
+      "Page 7 content",
+      "Page 8 content",
+    ]);
+    expect(progress).toEqual(progress.toSorted((a, b) => a - b));
+    expect(progress.at(-1)).toBe(1);
   });
 
   it("rejects non-PDF bytes with invalid-pdf ConversionError", async () => {

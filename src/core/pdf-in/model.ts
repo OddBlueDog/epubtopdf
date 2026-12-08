@@ -39,6 +39,21 @@ export type PdfLink = {
 
 export type EncodedImageMediaType = "image/jpeg" | "image/png";
 
+export type PdfFontMediaType = "font/ttf" | "font/otf";
+
+export type PdfEmbeddedFont = {
+  /** Stable CSS font-family & file stem (e.g. `pdf-f1`). */
+  readonly id: string;
+  readonly mediaType: PdfFontMediaType;
+  readonly bytes: Uint8Array;
+};
+
+export type PlacedSvgImage = {
+  /** Placeholder token inside `svgMarkup` replaced with the deduplicated EPUB image href. */
+  readonly placeholder: string;
+  readonly image: EncodedImage;
+};
+
 export type EncodedImage = {
   readonly bytes: Uint8Array;
   readonly mediaType: EncodedImageMediaType;
@@ -62,9 +77,28 @@ export type ViewportRect = {
   readonly height: number;
 };
 
-export type PdfRenderedPage = {
+export type PlacedPageImage = {
   readonly image: EncodedImage;
-  /** Visible viewport region represented by `image`, in uncropped page points. */
+  /**
+   * Placement of `image` inside the page's `viewport` (in viewport-local PDF points), or
+   * `undefined` when `image` covers the full `viewport` (`width:100%;height:100%`).
+   */
+  readonly placement: ViewportRect | undefined;
+};
+
+export type PdfRenderedPage = {
+  /**
+   * One or more encoded page/ink-band images to composite on the white page.
+   * Empty when a page is rendered as vector SVG or is a blank white page storing 0 bytes.
+   */
+  readonly images: readonly PlacedPageImage[];
+  /** Inline fixed-layout `<svg>` markup when the page was translated directly from PDF vectors. */
+  readonly svgMarkup?: string | undefined;
+  /** Embedded raster figures referenced by placeholders inside `svgMarkup`. */
+  readonly svgImages?: readonly PlacedSvgImage[] | undefined;
+  /** Embedded font ids from `PdfDocument.fonts` referenced by `svgMarkup`. */
+  readonly usedFontIds?: readonly string[] | undefined;
+  /** Visible viewport region of the page in uncropped PDF points. */
   readonly viewport: ViewportRect;
 };
 
@@ -101,4 +135,6 @@ export type PdfDocument = {
   readonly outline: readonly PdfOutlineNode[];
   readonly pageLabels: readonly string[] | undefined;
   readonly pages: readonly PdfPage[];
+  /** Embedded OpenType/TrueType fonts extracted for vector fixed-layout pages. */
+  readonly fonts?: readonly PdfEmbeddedFont[] | undefined;
 };

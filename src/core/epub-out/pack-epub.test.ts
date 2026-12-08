@@ -23,5 +23,8 @@ describe("packEpub", () => {
     );
     expect(name).toBe("mimetype");
     expect(payload).toBe("application/epub+zip");
+    // Exact-size transferable ArrayBuffer with no extra padding.
+    expect(bytes.byteOffset).toBe(0);
+    expect(bytes.buffer.byteLength).toBe(bytes.byteLength);
   });
 });

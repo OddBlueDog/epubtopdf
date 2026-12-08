@@ -4,9 +4,16 @@ import { buildFixedStylesheet, buildReflowStylesheet } from "@/core/epub-out/sty
 import { DEFAULT_PDF_TO_EPUB_SETTINGS } from "@/core/pdf-to-epub-settings";
 
 describe("EPUB stylesheets", () => {
-  it("builds a zero-margin fixed-layout stylesheet with selectable text and link layers", () => {
-    const css = buildFixedStylesheet();
+  it("builds a zero-margin fixed-layout stylesheet with selectable text, vector and link layers", () => {
+    const css = buildFixedStylesheet([
+      { family: "pdf-f1", href: "../fonts/pdf-f1.ttf", mediaType: "font/ttf" },
+      { family: "pdf-f2", href: "../fonts/pdf-f2.otf", mediaType: "font/otf" },
+    ]);
+    expect(css).toContain('font-family: "pdf-f1"');
+    expect(css).toContain('url("../fonts/pdf-f1.ttf") format("truetype")');
+    expect(css).toContain('url("../fonts/pdf-f2.otf") format("opentype")');
     expect(css).toContain(".page-img");
+    expect(css).toContain(".page-vector");
     expect(css).toContain(".text-layer span");
     expect(css).toContain("color: transparent");
     expect(css).toContain(".link-layer a");

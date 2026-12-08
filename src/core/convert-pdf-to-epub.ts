@@ -4,16 +4,19 @@
  * → XHTML + CSS + NAV/NCX + OPF → OCF EPUB 3 archive.
  */
 import type { ConversionProgress, ConversionStage } from "@/core/convert";
+import { createImageDeduplicator } from "@/core/epub-out/image-dedup";
 import type { NavTocItem, PageListItem } from "@/core/epub-out/nav";
 import { renderNavXhtml, renderTocNcx } from "@/core/epub-out/nav";
 import type { EpubArchiveFile } from "@/core/epub-out/pack-epub";
 import { packEpub } from "@/core/epub-out/pack-epub";
 import type { OpfManifestEntry, OpfSpineEntry } from "@/core/epub-out/package-opf";
 import { renderPackageOpf } from "@/core/epub-out/package-opf";
+import type { FixedStylesheetFont } from "@/core/epub-out/stylesheet";
 import { buildFixedStylesheet, buildReflowStylesheet } from "@/core/epub-out/stylesheet";
+import type { FixedPageImageLayer } from "@/core/epub-out/xhtml-fixed";
 import { renderFixedPageXhtml } from "@/core/epub-out/xhtml-fixed";
 import { renderReflowChapterXhtml } from "@/core/epub-out/xhtml-reflow";
-import { mediaTypeExtension } from "@/core/epub-out/xml-writer";
+import { fontMediaTypeExtension, mediaTypeExtension } from "@/core/epub-out/xml-writer";
 import { ConversionError } from "@/core/errors";
 import { loadPdf } from "@/core/pdf-in/load-pdf";
 import type { PdfDocument, PdfOutlineNode } from "@/core/pdf-in/model";
@@ -30,6 +33,8 @@ export type PdfToEpubInput = {
   readonly pdf: Uint8Array;
   readonly fileName: string;
   readonly settings: PdfToEpubSettings;
+  /** Allows PDF.js to consume `pdf` without cloning (safe when worker owns the buffer). */
+  readonly transferOwnership?: boolean;
   readonly onProgress?: (progress: ConversionProgress) => void;
 };
 
@@ -100,12 +105,42 @@ const buildFixedLayoutPackage = (
   settings: PdfToEpubSettings,
   reportImages: (fraction: number) => void,
 ): BuiltPackage => {
-  const files: EpubArchiveFile[] = [{ path: "styles/book.css", content: buildFixedStylesheet() }];
+  const usedFontIds = new Set<string>();
+  for (const page of doc.pages) {
+    for (const fontId of page.rendered?.usedFontIds ?? []) {
+      usedFontIds.add(fontId);
+    }
+  }
+
+  const stylesheetFonts: FixedStylesheetFont[] = [];
+  const fontFiles: EpubArchiveFile[] = [];
+  const fontManifest: OpfManifestEntry[] = [];
+  for (const font of doc.fonts ?? []) {
+    if (!usedFontIds.has(font.id)) {
+      continue;
+    }
+    const ext = fontMediaTypeExtension(font.mediaType);
+    const fontPath = `fonts/${font.id}.${ext}`;
+    fontFiles.push({ path: fontPath, content: font.bytes, compress: true });
+    fontManifest.push({ id: `font-${font.id}`, href: fontPath, mediaType: font.mediaType });
+    stylesheetFonts.push({
+      family: font.id,
+      href: `../${fontPath}`,
+      mediaType: font.mediaType,
+    });
+  }
+
+  const files: EpubArchiveFile[] = [
+    { path: "styles/book.css", content: buildFixedStylesheet(stylesheetFonts) },
+    ...fontFiles,
+  ];
   const manifest: OpfManifestEntry[] = [
     { id: "css", href: "styles/book.css", mediaType: "text/css" },
+    ...fontManifest,
   ];
   const spine: OpfSpineEntry[] = [];
   const pageList: PageListItem[] = [];
+  const dedup = settings.optimizeFileSize ? createImageDeduplicator() : undefined;
   let coverImageId: string | undefined;
 
   for (let i = 0; i < doc.pages.length; i++) {
@@ -122,21 +157,80 @@ const buildFixedLayoutPackage = (
       );
     }
 
-    const ext = mediaTypeExtension(rendered.image.mediaType);
-    const imgId = `page-img-${padPage(pageNumber)}`;
-    const imgPath = `images/page-${padPage(pageNumber)}.${ext}`;
     const isCover = settings.includeCover && i === 0;
-    if (isCover) {
-      coverImageId = imgId;
+    const imageLayers: FixedPageImageLayer[] = [];
+    let resolvedSvg = rendered.svgMarkup;
+
+    if (resolvedSvg !== undefined && rendered.svgImages !== undefined) {
+      for (let imgIndex = 0; imgIndex < rendered.svgImages.length; imgIndex++) {
+        const placedSvgImg = rendered.svgImages[imgIndex];
+        if (placedSvgImg === undefined) {
+          continue;
+        }
+        const ext = mediaTypeExtension(placedSvgImg.image.mediaType);
+        const preferredId = `page-svg-img-${padPage(pageNumber)}-${imgIndex + 1}`;
+        const preferredPath = `images/page-${padPage(pageNumber)}-fig-${imgIndex + 1}.${ext}`;
+        const registered =
+          dedup === undefined
+            ? {
+                id: preferredId,
+                path: preferredPath,
+                mediaType: placedSvgImg.image.mediaType,
+                isNew: true,
+              }
+            : dedup.register(
+                placedSvgImg.image.bytes,
+                placedSvgImg.image.mediaType,
+                preferredId,
+                preferredPath,
+              );
+        if (registered.isNew) {
+          files.push({ path: registered.path, content: placedSvgImg.image.bytes, compress: false });
+          manifest.push({
+            id: registered.id,
+            href: registered.path,
+            mediaType: registered.mediaType,
+          });
+        }
+        resolvedSvg = resolvedSvg.replaceAll(placedSvgImg.placeholder, `../${registered.path}`);
+      }
     }
 
-    files.push({ path: imgPath, content: rendered.image.bytes, compress: false });
-    manifest.push({
-      id: imgId,
-      href: imgPath,
-      mediaType: rendered.image.mediaType,
-      ...(isCover ? { properties: ["cover-image"] } : {}),
-    });
+    const multiBand = rendered.images.length > 1;
+    for (let bandIndex = 0; bandIndex < rendered.images.length; bandIndex++) {
+      const placed = rendered.images[bandIndex];
+      if (placed === undefined) {
+        continue;
+      }
+      const ext = mediaTypeExtension(placed.image.mediaType);
+      const suffix = multiBand ? `-${bandIndex + 1}` : "";
+      const preferredId = `page-img-${padPage(pageNumber)}${suffix}`;
+      const preferredPath = `images/page-${padPage(pageNumber)}${suffix}.${ext}`;
+      const registered =
+        dedup === undefined
+          ? {
+              id: preferredId,
+              path: preferredPath,
+              mediaType: placed.image.mediaType,
+              isNew: true,
+            }
+          : dedup.register(placed.image.bytes, placed.image.mediaType, preferredId, preferredPath);
+
+      const markAsCover = isCover && bandIndex === 0;
+      if (markAsCover) {
+        coverImageId = registered.id;
+      }
+      if (registered.isNew) {
+        files.push({ path: registered.path, content: placed.image.bytes, compress: false });
+        manifest.push({
+          id: registered.id,
+          href: registered.path,
+          mediaType: registered.mediaType,
+          ...(markAsCover ? { properties: ["cover-image"] } : {}),
+        });
+      }
+      imageLayers.push({ href: `../${registered.path}`, placement: placed.placement });
+    }
 
     const textSpans = settings.selectableText
       ? projectTextOverlay(page.textItems, rendered.viewport)
@@ -155,7 +249,8 @@ const buildFixedLayoutPackage = (
         language,
         width: rendered.viewport.width,
         height: rendered.viewport.height,
-        imageHref: `../${imgPath}`,
+        images: imageLayers,
+        svgMarkup: resolvedSvg,
         stylesheetHref: "../styles/book.css",
         textSpans,
         links,
@@ -166,6 +261,7 @@ const buildFixedLayoutPackage = (
       id: pageId,
       href: pagePath,
       mediaType: "application/xhtml+xml",
+      ...(resolvedSvg === undefined ? {} : { properties: ["svg"] }),
     });
     const spreadProps =
       isCover && settings.spread === "spread" ? ["rendition:page-spread-center"] : undefined;
@@ -207,16 +303,16 @@ const buildReflowablePackage = (
   let coverImageId: string | undefined;
 
   // Optional cover page rendered from page 1.
-  const firstRendered = doc.pages[0]?.rendered;
-  if (settings.includeCover && firstRendered !== undefined) {
-    const ext = mediaTypeExtension(firstRendered.image.mediaType);
+  const coverImage = doc.pages[0]?.rendered?.images[0]?.image;
+  if (settings.includeCover && coverImage !== undefined) {
+    const ext = mediaTypeExtension(coverImage.mediaType);
     const coverImgPath = `images/cover.${ext}`;
     coverImageId = "cover-image";
-    files.push({ path: coverImgPath, content: firstRendered.image.bytes, compress: false });
+    files.push({ path: coverImgPath, content: coverImage.bytes, compress: false });
     manifest.push({
       id: coverImageId,
       href: coverImgPath,
-      mediaType: firstRendered.image.mediaType,
+      mediaType: coverImage.mediaType,
       properties: ["cover-image"],
     });
     const coverPagePath = "chapters/cover.xhtml";
@@ -240,20 +336,38 @@ const buildReflowablePackage = (
     spine.push({ idref: "cover-page" });
   }
 
-  // Register extracted embedded images.
+  // Register extracted embedded images (deduplicating repeated logos/ornaments when optimising).
   const imageHrefById = new Map<string, string>();
+  const dedup = settings.optimizeFileSize ? createImageDeduplicator() : undefined;
   if (settings.includeImages) {
     for (const page of doc.pages) {
       for (const embedded of page.embeddedImages) {
         const ext = mediaTypeExtension(embedded.image.mediaType);
-        const path = `images/${embedded.id}.${ext}`;
-        files.push({ path, content: embedded.image.bytes, compress: false });
-        manifest.push({
-          id: `img-${embedded.id}`,
-          href: path,
-          mediaType: embedded.image.mediaType,
-        });
-        imageHrefById.set(embedded.id, `../${path}`);
+        const preferredId = `img-${embedded.id}`;
+        const preferredPath = `images/${embedded.id}.${ext}`;
+        const registered =
+          dedup === undefined
+            ? {
+                id: preferredId,
+                path: preferredPath,
+                mediaType: embedded.image.mediaType,
+                isNew: true,
+              }
+            : dedup.register(
+                embedded.image.bytes,
+                embedded.image.mediaType,
+                preferredId,
+                preferredPath,
+              );
+        if (registered.isNew) {
+          files.push({ path: registered.path, content: embedded.image.bytes, compress: false });
+          manifest.push({
+            id: registered.id,
+            href: registered.path,
+            mediaType: registered.mediaType,
+          });
+        }
+        imageHrefById.set(embedded.id, `../${registered.path}`);
       }
     }
   }
@@ -333,11 +447,17 @@ export const convertPdfToEpub = async ({
   pdf,
   fileName,
   settings,
+  transferOwnership,
   onProgress,
 }: PdfToEpubInput): Promise<PdfToEpubOutput> => {
   stageReporter(onProgress, "reading")(0);
   const fixed = settings.layout === "original";
-  const imageQuality = IMAGE_QUALITIES[settings.imageQuality];
+  const baseImageQuality = IMAGE_QUALITIES[settings.imageQuality];
+  // In fixed-layout mode, `Render sharpness` explicitly controls page DPI (only `compact` caps edge).
+  const pageImageQuality =
+    fixed && settings.imageQuality !== "compact"
+      ? { ...baseImageQuality, maxDimension: undefined }
+      : baseImageQuality;
 
   const doc = await loadPdf(pdf, {
     renderPages: fixed,
@@ -345,11 +465,20 @@ export const convertPdfToEpub = async ({
     renderScale: renderScale(settings.resolution),
     trimMargins: fixed && settings.trimMargins,
     trimPaddingPt: mmToPoints(settings.trimPaddingMm),
+    // Fixed-layout overlay only needs text when selectableText is enabled, and never needs
+    // PDF operator-list bold/italic/colour parsing.
+    extractText: !fixed || settings.selectableText,
+    extractFontStyles: !fixed,
+    extractTextColors: !fixed && settings.preservePdfStyles,
     extractLinks: fixed && settings.preserveLinks,
     extractEmbeddedImages: !fixed && settings.includeImages,
-    imageQuality,
+    imageQuality: pageImageQuality,
+    imageQualityId: settings.imageQuality,
     // Keep PNG lossless for "original" quality; use crisp JPEG for "balanced" and "compact".
     preferJpegForPages: settings.imageQuality !== "original",
+    pageFormat: settings.pageFormat,
+    optimizeFileSize: settings.optimizeFileSize,
+    ...(transferOwnership === undefined ? {} : { transferOwnership }),
     onProgress: stageReporter(onProgress, "parsing"),
   });
 

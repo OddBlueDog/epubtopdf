@@ -2,16 +2,27 @@
  * Loads a PDF file via PDF.js and extracts all data needed by both fixed-layout and
  * reflowable EPUB generators: metadata, outline, page text runs (with fonts & colours),
  * clickable links, embedded images, and rendered page images (with optional margin crop).
+ *
+ * Performance architecture:
+ * - Skips `getOperatorList()` and `getTextContent()` whenever the active mode doesn't need them.
+ * - Encodes rendered pages directly from `OffscreenCanvas` via native `convertToBlob()` (zero
+ *   `getImageData` readback when not trimming margins; GPU `drawImage` crop when trimming).
+ * - Uses a 2-slot ping-pong canvas pool in fixed-layout mode so page N encodes on the codec
+ *   thread while PDF.js renders page N+1, and hardware acceleration stays enabled unless trimming.
+ * - Runs reflowable page extraction through a bounded concurrency pool (4 pages in flight).
  */
 import type { PDFDocumentProxy, PDFPageProxy, PageViewport } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 import { ConversionError } from "@/core/errors";
+import type { CanvasPool } from "@/core/pdf-in/canvas-pool";
+import { createOffscreenCanvasPool } from "@/core/pdf-in/canvas-pool";
+import { cropRgbaBuffer } from "@/core/pdf-in/crop-bounds";
 import {
-  computeCropViewport,
-  cropRgbaBuffer,
-  findRgbaContentBounds,
-} from "@/core/pdf-in/crop-bounds";
-import { encodeRgbaImage, normalizePdfImageToRgba } from "@/core/pdf-in/image-encode";
+  encodeCanvasImage,
+  encodeGrayscaleImage,
+  encodeRgbaImage,
+  normalizePdfImageToRgba,
+} from "@/core/pdf-in/image-encode";
 import type {
   PdfDocument,
   PdfEmbeddedImage,
@@ -22,10 +33,16 @@ import type {
   PdfPage,
   PdfRenderedPage,
   PdfTextItem,
+  PlacedPageImage,
+  PlacedSvgImage,
   ViewportRect,
 } from "@/core/pdf-in/model";
+import type { PageEncodingFormat } from "@/core/pdf-in/page-analysis";
+import { analyzeRgbaPage, choosePageEncoding, planPageRender } from "@/core/pdf-in/page-analysis";
 import { openPdfDocument, OPS } from "@/core/pdf-in/pdfjs-runtime";
-import type { ImageQualityProfile } from "@/core/settings";
+import type { VectorFontLike, VectorFontRegistry, VectorSvgImageRef } from "@/core/pdf-in/svg-page";
+import { buildVectorPageSvg, createVectorFontRegistry } from "@/core/pdf-in/svg-page";
+import type { ImageQualityId, ImageQualityProfile } from "@/core/settings";
 
 export type LoadPdfOptions = {
   /** Render full raster page images (used for fixed-layout mode). */
@@ -38,20 +55,35 @@ export type LoadPdfOptions = {
   readonly trimMargins: boolean;
   /** Padding kept around trimmed content, in PDF points. */
   readonly trimPaddingPt: number;
+  /** Extract page text runs (default `true`; set `false` when fixed-layout text overlay is off). */
+  readonly extractText?: boolean;
+  /** Populate font bold/italic flags via PDF.js font objects (default `true`; unneeded in fixed mode). */
+  readonly extractFontStyles?: boolean;
+  /** Extract non-black text fill colours from the operator list (default `true`; unneeded in fixed mode). */
+  readonly extractTextColors?: boolean;
   /** Extract clickable link annotations. */
   readonly extractLinks: boolean;
   /** Extract embedded raster figures (used for reflowable mode). */
   readonly extractEmbeddedImages: boolean;
   /** Output image quality profile for rendered pages and embedded figures. */
   readonly imageQuality: ImageQualityProfile;
+  /** Symbolic quality preset (`original` / `balanced` / `compact`) for smart page encoding. */
+  readonly imageQualityId?: ImageQualityId;
   /** Prefer JPEG over PNG for full rendered pages unless profile is lossless original. */
   readonly preferJpegForPages: boolean;
+  /** Per-page format selection (`auto` uses grayscale PNG for B&W text and JPEG for colour). */
+  readonly pageFormat?: PageEncodingFormat;
+  /** Enable tight ink-box cropping, blank-page omission, and monochrome PNG optimisation. */
+  readonly optimizeFileSize?: boolean;
+  /** Pass `bytes` straight to PDF.js without cloning (only when caller exclusively owns buffer). */
+  readonly transferOwnership?: boolean;
   readonly onProgress?: (fraction: number) => void;
 };
 
 const PDF_MAGIC = "%PDF-";
 const MAX_HEADER_OFFSET = 1024;
 const MIN_EMBEDDED_IMAGE_PX = 16;
+const REFLOW_CONCURRENCY = 4;
 
 /** Checks the PDF spec §7.5.2 header signature within the first 1024 bytes. */
 export const hasPdfHeader = (bytes: Uint8Array): boolean => {
@@ -261,12 +293,13 @@ const readFontFlags = (
   page: PDFPageProxy,
   fontName: string,
   styleFamily: string | undefined,
+  readCommonObjs: boolean,
 ): { readonly fontFamily: PdfGenericFont; readonly bold: boolean; readonly italic: boolean } => {
   let bold = false;
   let italic = false;
   let rawName: string | undefined;
 
-  if (page.commonObjs.has(fontName)) {
+  if (readCommonObjs && page.commonObjs.has(fontName)) {
     const fontObj: unknown = page.commonObjs.get(fontName);
     if (typeof fontObj === "object" && fontObj !== null) {
       bold = Reflect.get(fontObj, "bold") === true || Reflect.get(fontObj, "black") === true;
@@ -294,13 +327,17 @@ const readFontFlags = (
   };
 };
 
-const extractTextItems = async (
+type RawTextContent = Awaited<ReturnType<PDFPageProxy["getTextContent"]>>;
+
+const buildTextItems = (
   page: PDFPageProxy,
   viewport: PageViewport,
-  opList: OperatorListData,
-): Promise<readonly PdfTextItem[]> => {
-  const content = await page.getTextContent();
-  const colors = extractTextColors(opList);
+  content: RawTextContent,
+  opList: OperatorListData | undefined,
+  readCommonObjs: boolean,
+  extractColors: boolean,
+): readonly PdfTextItem[] => {
+  const colors = extractColors && opList !== undefined ? extractTextColors(opList) : [];
   const viewportMatrix = toMatrix(viewport.transform);
   const items: PdfTextItem[] = [];
   let colorIndex = 0;
@@ -328,7 +365,7 @@ const extractTextItems = async (
     const x = tx[4];
     const y = tx[5] - fontSize * ascent;
     const width = Math.max(0, rawItem.width * viewport.scale);
-    const flags = readFontFlags(page, rawItem.fontName, style?.fontFamily);
+    const flags = readFontFlags(page, rawItem.fontName, style?.fontFamily, readCommonObjs);
 
     items.push({
       text,
@@ -356,6 +393,7 @@ const extractLinks = async (
 ): Promise<readonly PdfLink[]> => {
   const annotations: readonly unknown[] = await page.getAnnotations();
   const links: PdfLink[] = [];
+  const viewportMatrix = toMatrix(viewport.transform);
 
   for (const raw of annotations) {
     if (typeof raw !== "object" || raw === null || Reflect.get(raw, "subtype") !== "Link") {
@@ -365,7 +403,6 @@ const extractLinks = async (
     if (!Array.isArray(rect) || rect.length < 4) {
       continue;
     }
-    const viewportMatrix = toMatrix(viewport.transform);
     const [x1, y1] = transformPoint(viewportMatrix, Number(rect[0]), Number(rect[1]));
     const [x2, y2] = transformPoint(viewportMatrix, Number(rect[2]), Number(rect[3]));
     const left = Math.min(x1, x2);
@@ -397,11 +434,12 @@ const extractLinks = async (
 const getPageObject = (page: PDFPageProxy, id: string): Promise<unknown> =>
   new Promise((resolve) => {
     try {
-      if (page.objs.has(id)) {
-        resolve(page.objs.get(id));
+      const store = id.startsWith("g_") ? page.commonObjs : page.objs;
+      if (store.has(id)) {
+        resolve(store.get(id));
         return;
       }
-      page.objs.get(id, (data: unknown) => {
+      store.get(id, (data: unknown) => {
         resolve(data);
       });
     } catch {
@@ -409,12 +447,50 @@ const getPageObject = (page: PDFPageProxy, id: string): Promise<unknown> =>
     }
   });
 
+const bitmapToRgba = (
+  bitmap: ImageBitmap,
+  width: number,
+  height: number,
+  fillWhite: boolean,
+): Uint8ClampedArray | undefined => {
+  if (typeof OffscreenCanvas === "undefined") {
+    return undefined;
+  }
+  const canvas = new OffscreenCanvas(width, height);
+  try {
+    const ctx = canvas.getContext("2d");
+    if (ctx === null) {
+      return undefined;
+    }
+    if (fillWhite) {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+    }
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    return ctx.getImageData(0, 0, width, height).data;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+};
+
+const hasTransparency = (rgba: Uint8ClampedArray): boolean => {
+  for (let i = 3; i < rgba.length; i += 4) {
+    if ((rgba[i] ?? 255) < 250) {
+      return true;
+    }
+  }
+  return false;
+};
+
 const extractEmbeddedImages = async (
   page: PDFPageProxy,
   viewport: PageViewport,
   opList: OperatorListData,
   pageIndex: number,
   profile: ImageQualityProfile,
+  imageQualityId: ImageQualityId,
+  optimizeFileSize: boolean,
 ): Promise<readonly PdfEmbeddedImage[]> => {
   const viewportMatrix = toMatrix(viewport.transform);
   const stack: Matrix2D[] = [];
@@ -479,25 +555,24 @@ const extractEmbeddedImages = async (
       let rgba: Uint8ClampedArray | undefined;
       if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) {
         rgba = normalizePdfImageToRgba(data, width, height, kind);
-      } else if (
-        typeof ImageBitmap !== "undefined" &&
-        bitmap instanceof ImageBitmap &&
-        typeof OffscreenCanvas !== "undefined"
-      ) {
-        const canvas = new OffscreenCanvas(width, height);
-        const ctx = canvas.getContext("2d");
-        if (ctx !== null) {
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, width, height);
-          ctx.drawImage(bitmap, 0, 0, width, height);
-          rgba = ctx.getImageData(0, 0, width, height).data;
-        }
+      } else if (typeof ImageBitmap !== "undefined" && bitmap instanceof ImageBitmap) {
+        rgba = bitmapToRgba(bitmap, width, height, true);
       }
       if (rgba === undefined) {
         continue;
       }
       // oxlint-disable-next-line no-await-in-loop
-      const encoded = await encodeRgbaImage(rgba, width, height, profile, false);
+      const encoded = await encodeEmbeddedRgba(
+        rgba,
+        width,
+        height,
+        profile,
+        imageQualityId,
+        optimizeFileSize,
+      );
+      if (encoded === undefined) {
+        continue;
+      }
       counter += 1;
       images.push({
         id: `p${pageIndex + 1}-img-${counter}`,
@@ -515,7 +590,7 @@ const extractEmbeddedImages = async (
   return images;
 };
 
-type RenderSurface = {
+type NodeRenderSurface = {
   readonly canvas: unknown;
   readonly context: {
     fillStyle: string | CanvasGradient | CanvasPattern;
@@ -530,69 +605,374 @@ type RenderSurface = {
   readonly destroy: () => void;
 };
 
-const createRenderSurface = (
+const createNodeRenderSurface = (
   doc: PDFDocumentProxy,
   width: number,
   height: number,
-): RenderSurface | undefined => {
-  if (typeof OffscreenCanvas !== "undefined") {
-    const canvas = new OffscreenCanvas(width, height);
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-    if (context === null) {
-      return undefined;
-    }
-    return {
-      canvas,
-      context,
-      destroy: () => {
-        canvas.width = 0;
-        canvas.height = 0;
-      },
-    };
-  }
-
+): NodeRenderSurface | undefined => {
   const factory: unknown = doc.canvasFactory;
-  if (typeof factory === "object" && factory !== null) {
-    const createFn: unknown = Reflect.get(factory, "create");
-    const destroyFn: unknown = Reflect.get(factory, "destroy");
-    if (typeof createFn === "function") {
-      const pair: unknown = Reflect.apply(createFn, factory, [width, height]);
-      if (typeof pair === "object" && pair !== null) {
-        const canvas: unknown = Reflect.get(pair, "canvas");
-        const context: unknown = Reflect.get(pair, "context");
-        if (
-          canvas !== null &&
-          canvas !== undefined &&
-          typeof context === "object" &&
-          context !== null
-        ) {
-          return {
-            canvas,
-            // Runtime-verified 2D canvas context returned by PDF.js's own CanvasFactory.
-            // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-            context: context as RenderSurface["context"],
-            destroy: () => {
-              if (typeof destroyFn === "function") {
-                Reflect.apply(destroyFn, factory, [pair]);
-              }
-            },
-          };
-        }
-      }
-    }
+  if (typeof factory !== "object" || factory === null) {
+    return undefined;
   }
-
-  return undefined;
+  const createFn: unknown = Reflect.get(factory, "create");
+  const destroyFn: unknown = Reflect.get(factory, "destroy");
+  if (typeof createFn !== "function") {
+    return undefined;
+  }
+  const pair: unknown = Reflect.apply(createFn, factory, [width, height]);
+  if (typeof pair !== "object" || pair === null) {
+    return undefined;
+  }
+  const canvas: unknown = Reflect.get(pair, "canvas");
+  const context: unknown = Reflect.get(pair, "context");
+  if (canvas === null || canvas === undefined || typeof context !== "object" || context === null) {
+    return undefined;
+  }
+  return {
+    canvas,
+    // Runtime-verified 2D canvas context returned by PDF.js's own CanvasFactory.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    context: context as NodeRenderSurface["context"],
+    destroy: () => {
+      if (typeof destroyFn === "function") {
+        Reflect.apply(destroyFn, factory, [pair]);
+      }
+    },
+  };
 };
 
-const renderPageToImage = async (
+type RenderOptions = {
+  readonly renderScale: number;
+  readonly trimMargins: boolean;
+  readonly trimPaddingPt: number;
+  readonly imageQuality: ImageQualityProfile;
+  readonly imageQualityId: ImageQualityId;
+  readonly pageFormat: PageEncodingFormat;
+  readonly optimizeFileSize: boolean;
+  readonly keepFullFrame: boolean;
+};
+
+const encodeEmbeddedRgba = (
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  profile: ImageQualityProfile,
+  imageQualityId: ImageQualityId,
+  optimizeFileSize: boolean,
+  skipBlank = true,
+) => {
+  if (optimizeFileSize && Math.max(width, height) <= (profile.maxDimension ?? 4096)) {
+    const analysis = analyzeRgbaPage(rgba, width, height);
+    if (analysis.colorProfile === "blank") {
+      if (skipBlank) {
+        return Promise.resolve(undefined);
+      }
+      const bitDepth = imageQualityId === "original" ? 8 : 4;
+      return Promise.resolve(encodeGrayscaleImage(rgba, width, height, bitDepth));
+    }
+    if (
+      analysis.colorProfile === "monochrome-text" ||
+      (analysis.colorProfile === "monochrome-photo" && imageQualityId === "original")
+    ) {
+      const bitDepth = imageQualityId === "original" ? 8 : 4;
+      return Promise.resolve(encodeGrayscaleImage(rgba, width, height, bitDepth));
+    }
+  }
+  return encodeRgbaImage(rgba, width, height, profile, false);
+};
+
+const resolveOneVectorSvgImage = async (
+  page: PDFPageProxy,
+  ref: VectorSvgImageRef,
+  profile: ImageQualityProfile,
+  imageQualityId: ImageQualityId,
+  optimizeFileSize: boolean,
+): Promise<PlacedSvgImage | undefined> => {
+  const raw =
+    ref.inlineData ?? (ref.objId === undefined ? undefined : await getPageObject(page, ref.objId));
+  if (typeof raw !== "object" || raw === null) {
+    return undefined;
+  }
+  const width = Number(Reflect.get(raw, "width") ?? 0);
+  const height = Number(Reflect.get(raw, "height") ?? 0);
+  if (width <= 0 || height <= 0) {
+    return undefined;
+  }
+  const data: unknown = Reflect.get(raw, "data");
+  const kind = Number(Reflect.get(raw, "kind") ?? 3);
+  const bitmap: unknown = Reflect.get(raw, "bitmap");
+
+  let rgba: Uint8ClampedArray | undefined;
+  if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) {
+    rgba = normalizePdfImageToRgba(data, width, height, kind);
+  } else if (typeof ImageBitmap !== "undefined" && bitmap instanceof ImageBitmap) {
+    rgba = bitmapToRgba(bitmap, width, height, false);
+  }
+  if (rgba === undefined || hasTransparency(rgba)) {
+    // Transparent images (e.g. masked crests over colour fills) fall back to raster for exact compositing.
+    return undefined;
+  }
+  const encoded = await encodeEmbeddedRgba(
+    rgba,
+    width,
+    height,
+    profile,
+    imageQualityId,
+    optimizeFileSize,
+    false,
+  );
+  return encoded === undefined ? undefined : { placeholder: ref.placeholder, image: encoded };
+};
+
+const resolveVectorSvgImages = async (
+  page: PDFPageProxy,
+  refs: readonly VectorSvgImageRef[],
+  profile: ImageQualityProfile,
+  imageQualityId: ImageQualityId,
+  optimizeFileSize: boolean,
+): Promise<readonly PlacedSvgImage[] | undefined> => {
+  const resolved = await Promise.all(
+    refs.map((ref) =>
+      resolveOneVectorSvgImage(page, ref, profile, imageQualityId, optimizeFileSize),
+    ),
+  );
+  const placed: PlacedSvgImage[] = [];
+  for (const item of resolved) {
+    if (item === undefined) {
+      return undefined;
+    }
+    placed.push(item);
+  }
+  return placed;
+};
+
+const readVectorFontLike = (raw: unknown): VectorFontLike | undefined => {
+  if (typeof raw !== "object" || raw === null) {
+    return undefined;
+  }
+  const dataVal: unknown = Reflect.get(raw, "data");
+  const fmVal: unknown = Reflect.get(raw, "fontMatrix");
+  const readStr = (key: string): string | undefined => {
+    const v: unknown = Reflect.get(raw, key);
+    return typeof v === "string" ? v : undefined;
+  };
+  const readBool = (key: string): boolean | undefined => {
+    const v: unknown = Reflect.get(raw, key);
+    return typeof v === "boolean" ? v : undefined;
+  };
+  const readNum = (key: string): number | undefined => {
+    const v: unknown = Reflect.get(raw, key);
+    return typeof v === "number" ? v : undefined;
+  };
+  return {
+    loadedName: readStr("loadedName"),
+    name: readStr("name"),
+    data: dataVal instanceof Uint8Array ? dataVal : undefined,
+    missingFile: readBool("missingFile"),
+    isType3Font: readBool("isType3Font"),
+    isInvalidPDFjsFont: readBool("isInvalidPDFjsFont"),
+    vertical: readBool("vertical"),
+    remeasure: readBool("remeasure"),
+    bold: readBool("bold"),
+    black: readBool("black"),
+    italic: readBool("italic"),
+    ascent: readNum("ascent"),
+    descent: readNum("descent"),
+    fontMatrix: Array.isArray(fmVal) ? fmVal.map(Number) : undefined,
+  };
+};
+
+const tryBuildVectorRenderedPage = async (
+  page: PDFPageProxy,
+  baseViewport: PageViewport,
+  opList: OperatorListData,
+  fontRegistry: VectorFontRegistry,
+  options: RenderOptions,
+): Promise<PdfRenderedPage | undefined> => {
+  const vector = buildVectorPageSvg({
+    opList,
+    viewportTransform: baseViewport.transform,
+    pageWidth: baseViewport.width,
+    pageHeight: baseViewport.height,
+    resolveFont: (fontId): VectorFontLike | undefined =>
+      page.commonObjs.has(fontId) ? readVectorFontLike(page.commonObjs.get(fontId)) : undefined,
+    fontRegistry,
+    trimMargins: options.trimMargins,
+    trimPaddingPt: options.trimPaddingPt,
+  });
+
+  if (vector === undefined) {
+    return undefined;
+  }
+  if (vector.svgMarkup === undefined) {
+    return { images: [], viewport: vector.viewport };
+  }
+
+  const svgImages =
+    vector.imageRefs.length === 0
+      ? []
+      : await resolveVectorSvgImages(
+          page,
+          vector.imageRefs,
+          options.imageQuality,
+          options.imageQualityId,
+          options.optimizeFileSize,
+        );
+  if (svgImages === undefined) {
+    return undefined;
+  }
+
+  return {
+    images: [],
+    svgMarkup: vector.svgMarkup,
+    svgImages,
+    usedFontIds: vector.usedFontIds,
+    viewport: vector.viewport,
+  };
+};
+
+const resolveImageQualityId = (options: LoadPdfOptions): ImageQualityId =>
+  options.imageQualityId ?? (options.preferJpegForPages ? "balanced" : "original");
+
+const resolvePageFormat = (options: LoadPdfOptions): PageEncodingFormat =>
+  options.pageFormat ?? "auto";
+
+const resolveOptimizeFileSize = (options: LoadPdfOptions): boolean =>
+  options.optimizeFileSize ?? true;
+
+type PendingPageRender = {
+  readonly rendered: Promise<PdfRenderedPage>;
+};
+
+/**
+ * Renders a page onto a pooled `OffscreenCanvas` and encodes it with either compact grayscale
+ * PNG (sync zero-copy from the tight ink region) or async native `convertToBlob()` JPEG/PNG.
+ * Returns the encoding promise wrapped in an object so `await` does not flatten/block on it,
+ * allowing the caller to render the next page onto the other ping-pong slot immediately.
+ */
+const startPooledPageRender = async (
+  page: PDFPageProxy,
+  baseViewport: PageViewport,
+  pool: CanvasPool,
+  options: RenderOptions,
+): Promise<PendingPageRender | undefined> => {
+  const maxEdge = options.imageQuality.maxDimension ?? 4096;
+  const longestBase = Math.max(baseViewport.width, baseViewport.height, 1);
+  const clampedScale = Math.min(options.renderScale, maxEdge / longestBase);
+  const renderViewport = page.getViewport({ scale: Math.max(0.5, clampedScale) });
+  const pixelWidth = Math.max(1, Math.round(renderViewport.width));
+  const pixelHeight = Math.max(1, Math.round(renderViewport.height));
+
+  const slot = await pool.acquire(pixelWidth, pixelHeight);
+  if (slot === undefined) {
+    return undefined;
+  }
+
+  slot.context.fillStyle = "#ffffff";
+  slot.context.fillRect(0, 0, pixelWidth, pixelHeight);
+
+  const renderParams = {
+    // PDF.js accepts OffscreenCanvas + OffscreenCanvasRenderingContext2D at runtime.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    canvas: slot.canvas as unknown as HTMLCanvasElement,
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    canvasContext: slot.context as unknown as CanvasRenderingContext2D,
+    viewport: renderViewport,
+    background: "rgb(255, 255, 255)",
+  };
+  await page.render(renderParams).promise;
+
+  const fullViewport: ViewportRect = {
+    left: 0,
+    top: 0,
+    width: baseViewport.width,
+    height: baseViewport.height,
+  };
+  const needsPixelRead =
+    options.trimMargins || options.optimizeFileSize || options.pageFormat === "auto";
+
+  if (!needsPixelRead) {
+    const encoding = choosePageEncoding("color", options.pageFormat, options.imageQualityId);
+    const encodePromise = encodeCanvasImage(
+      slot.canvas,
+      options.imageQuality,
+      encoding.kind === "jpeg",
+      undefined,
+      encoding.kind === "jpeg" ? encoding.quality : undefined,
+    ).then((image): PdfRenderedPage => ({
+      images: [{ image, placement: undefined }],
+      viewport: fullViewport,
+    }));
+    slot.trackEncode(encodePromise);
+    return { rendered: encodePromise };
+  }
+
+  const fullRgba = slot.context.getImageData(0, 0, pixelWidth, pixelHeight).data;
+  const plan = planPageRender({
+    rgba: fullRgba,
+    baseWidth: baseViewport.width,
+    baseHeight: baseViewport.height,
+    pixelWidth,
+    pixelHeight,
+    trimMargins: options.trimMargins,
+    trimPaddingPt: options.trimPaddingPt,
+    optimizeFileSize: options.optimizeFileSize,
+    keepFullFrame: options.keepFullFrame,
+    pageFormat: options.pageFormat,
+    imageQualityId: options.imageQualityId,
+  });
+
+  if (plan.bands.length === 0) {
+    return { rendered: Promise.resolve({ images: [], viewport: plan.viewport }) };
+  }
+
+  const hasAsyncBand = plan.bands.some((band) => band.encoding.kind !== "grayscale-png");
+  if (!hasAsyncBand) {
+    const images: PlacedPageImage[] = plan.bands.map((band) => {
+      const bitDepth = band.encoding.kind === "grayscale-png" ? band.encoding.bitDepth : 8;
+      return {
+        image: encodeGrayscaleImage(fullRgba, pixelWidth, pixelHeight, bitDepth, band.cropPixels),
+        placement: band.placement,
+      };
+    });
+    return { rendered: Promise.resolve({ images, viewport: plan.viewport }) };
+  }
+
+  // Starts native C++ JPEG/PNG encoding on the codec thread while the next page renders.
+  const encodePromise = Promise.all(
+    plan.bands.map(async (band): Promise<PlacedPageImage> => {
+      if (band.encoding.kind === "grayscale-png") {
+        return {
+          image: encodeGrayscaleImage(
+            fullRgba,
+            pixelWidth,
+            pixelHeight,
+            band.encoding.bitDepth,
+            band.cropPixels,
+          ),
+          placement: band.placement,
+        };
+      }
+      const image = await encodeCanvasImage(
+        slot.canvas,
+        options.imageQuality,
+        band.encoding.kind === "jpeg",
+        band.cropPixels,
+        band.encoding.kind === "jpeg" ? band.encoding.quality : undefined,
+      );
+      return { image, placement: band.placement };
+    }),
+  ).then((images): PdfRenderedPage => ({ images, viewport: plan.viewport }));
+  slot.trackEncode(encodePromise);
+  return { rendered: encodePromise };
+};
+
+/** Fallback page renderer for Node.js tests where `OffscreenCanvas` is absent. */
+const renderPageWithNodeFactory = async (
   doc: PDFDocumentProxy,
   page: PDFPageProxy,
   baseViewport: PageViewport,
-  options: Pick<
-    LoadPdfOptions,
-    "renderScale" | "trimMargins" | "trimPaddingPt" | "imageQuality" | "preferJpegForPages"
-  >,
+  options: RenderOptions,
 ): Promise<PdfRenderedPage | undefined> => {
   const maxEdge = options.imageQuality.maxDimension ?? 4096;
   const longestBase = Math.max(baseViewport.width, baseViewport.height, 1);
@@ -601,7 +981,7 @@ const renderPageToImage = async (
   const pixelWidth = Math.max(1, Math.round(renderViewport.width));
   const pixelHeight = Math.max(1, Math.round(renderViewport.height));
 
-  const surface = createRenderSurface(doc, pixelWidth, pixelHeight);
+  const surface = createNodeRenderSurface(doc, pixelWidth, pixelHeight);
   if (surface === undefined) {
     return undefined;
   }
@@ -609,61 +989,59 @@ const renderPageToImage = async (
   try {
     surface.context.fillStyle = "#ffffff";
     surface.context.fillRect(0, 0, pixelWidth, pixelHeight);
-
-    const renderParams = {
-      // PDF.js accepts both HTMLCanvasElement and OffscreenCanvas at runtime.
+    await page.render({
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       canvas: surface.canvas as HTMLCanvasElement,
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       canvasContext: surface.context as CanvasRenderingContext2D,
       viewport: renderViewport,
       background: "rgb(255, 255, 255)",
-    };
-    await page.render(renderParams).promise;
+    }).promise;
 
     const fullRgba = surface.context.getImageData(0, 0, pixelWidth, pixelHeight).data;
-    let finalRgba = fullRgba;
-    let finalWidth = pixelWidth;
-    let finalHeight = pixelHeight;
-    let viewportRect: ViewportRect = {
-      left: 0,
-      top: 0,
-      width: baseViewport.width,
-      height: baseViewport.height,
-    };
+    const plan = planPageRender({
+      rgba: fullRgba,
+      baseWidth: baseViewport.width,
+      baseHeight: baseViewport.height,
+      pixelWidth,
+      pixelHeight,
+      trimMargins: options.trimMargins,
+      trimPaddingPt: options.trimPaddingPt,
+      optimizeFileSize: options.optimizeFileSize,
+      keepFullFrame: options.keepFullFrame,
+      pageFormat: options.pageFormat,
+      imageQualityId: options.imageQualityId,
+    });
 
-    if (options.trimMargins) {
-      const contentBounds = findRgbaContentBounds(fullRgba, pixelWidth, pixelHeight);
-      const croppedViewport = computeCropViewport(
-        baseViewport.width,
-        baseViewport.height,
-        pixelWidth,
-        pixelHeight,
-        contentBounds,
-        options.trimPaddingPt,
-      );
-      const scaleX = pixelWidth / baseViewport.width;
-      const scaleY = pixelHeight / baseViewport.height;
-      const cropped = cropRgbaBuffer(fullRgba, pixelWidth, pixelHeight, {
-        left: croppedViewport.left * scaleX,
-        top: croppedViewport.top * scaleY,
-        right: (croppedViewport.left + croppedViewport.width) * scaleX,
-        bottom: (croppedViewport.top + croppedViewport.height) * scaleY,
-      });
-      finalRgba = cropped.rgba;
-      finalWidth = cropped.width;
-      finalHeight = cropped.height;
-      viewportRect = croppedViewport;
-    }
-
-    const image = await encodeRgbaImage(
-      finalRgba,
-      finalWidth,
-      finalHeight,
-      options.imageQuality,
-      options.preferJpegForPages,
+    const images = await Promise.all(
+      plan.bands.map(async (band): Promise<PlacedPageImage> => {
+        if (band.encoding.kind === "grayscale-png") {
+          return {
+            image: encodeGrayscaleImage(
+              fullRgba,
+              pixelWidth,
+              pixelHeight,
+              band.encoding.bitDepth,
+              band.cropPixels,
+            ),
+            placement: band.placement,
+          };
+        }
+        const cropped =
+          band.cropPixels === undefined
+            ? { rgba: fullRgba, width: pixelWidth, height: pixelHeight }
+            : cropRgbaBuffer(fullRgba, pixelWidth, pixelHeight, band.cropPixels);
+        const image = await encodeRgbaImage(
+          cropped.rgba,
+          cropped.width,
+          cropped.height,
+          options.imageQuality,
+          band.encoding.kind === "jpeg",
+        );
+        return { image, placement: band.placement };
+      }),
     );
-    return { image, viewport: viewportRect };
+    return { images, viewport: plan.viewport };
   } finally {
     surface.destroy();
   }
@@ -693,13 +1071,142 @@ const classifyLoadError = (error: unknown): ConversionError => {
   return new ConversionError("invalid-pdf", `Could not read PDF: ${message}`, { cause: error });
 };
 
+type ExtractedPageDraft = {
+  readonly index: number;
+  readonly width: number;
+  readonly height: number;
+  readonly textItems: readonly PdfTextItem[];
+  readonly links: readonly PdfLink[];
+  readonly embeddedImages: readonly PdfEmbeddedImage[];
+  readonly renderedPromise: Promise<PdfRenderedPage | undefined>;
+};
+
+const extractOnePage = async (
+  doc: PDFDocumentProxy,
+  pageNumber: number,
+  options: LoadPdfOptions,
+  pool: CanvasPool | undefined,
+  fontRegistry: VectorFontRegistry | undefined,
+): Promise<ExtractedPageDraft> => {
+  const extractText = options.extractText ?? true;
+  const extractFontStyles = options.extractFontStyles ?? true;
+  const extractTextColorsFlag = options.extractTextColors ?? true;
+  const imageQualityId = resolveImageQualityId(options);
+  const pageFormat = resolvePageFormat(options);
+  const optimizeFileSize = resolveOptimizeFileSize(options);
+  const needsRasterCover = options.renderCoverPage && pageNumber === 1;
+  const tryVector =
+    fontRegistry !== undefined &&
+    options.renderPages &&
+    optimizeFileSize &&
+    pageFormat === "auto" &&
+    !needsRasterCover;
+  const needOpList =
+    tryVector ||
+    (extractText && (extractFontStyles || extractTextColorsFlag)) ||
+    options.extractEmbeddedImages;
+
+  const page = await doc.getPage(pageNumber);
+  try {
+    const baseViewport = page.getViewport({ scale: 1 });
+    const [opList, rawText, links] = await Promise.all([
+      needOpList ? page.getOperatorList() : Promise.resolve(undefined),
+      extractText ? page.getTextContent() : Promise.resolve(undefined),
+      options.extractLinks ? extractLinks(doc, page, baseViewport) : Promise.resolve([]),
+    ]);
+
+    const textItems =
+      rawText === undefined
+        ? []
+        : buildTextItems(
+            page,
+            baseViewport,
+            rawText,
+            opList,
+            extractFontStyles,
+            extractTextColorsFlag,
+          );
+
+    const embeddedImages =
+      options.extractEmbeddedImages && opList !== undefined
+        ? await extractEmbeddedImages(
+            page,
+            baseViewport,
+            opList,
+            pageNumber - 1,
+            options.imageQuality,
+            imageQualityId,
+            optimizeFileSize,
+          )
+        : [];
+
+    const shouldRender = options.renderPages || needsRasterCover;
+    let renderedPromise: Promise<PdfRenderedPage | undefined> = Promise.resolve(undefined);
+    if (shouldRender) {
+      const renderOptions: RenderOptions = {
+        renderScale: options.renderScale,
+        trimMargins: options.trimMargins,
+        trimPaddingPt: options.trimPaddingPt,
+        imageQuality: options.imageQuality,
+        imageQualityId,
+        pageFormat,
+        optimizeFileSize,
+        keepFullFrame: needsRasterCover && !options.trimMargins,
+      };
+
+      const vectorRendered =
+        tryVector && opList !== undefined
+          ? await tryBuildVectorRenderedPage(
+              page,
+              baseViewport,
+              opList,
+              fontRegistry,
+              renderOptions,
+            )
+          : undefined;
+
+      if (vectorRendered !== undefined) {
+        renderedPromise = Promise.resolve(vectorRendered);
+      } else if (pool === undefined) {
+        const rendered = await renderPageWithNodeFactory(doc, page, baseViewport, renderOptions);
+        renderedPromise = Promise.resolve(rendered);
+      } else {
+        const pending = await startPooledPageRender(page, baseViewport, pool, renderOptions);
+        renderedPromise = pending === undefined ? Promise.resolve(undefined) : pending.rendered;
+      }
+    }
+
+    return {
+      index: pageNumber - 1,
+      width: baseViewport.width,
+      height: baseViewport.height,
+      textItems,
+      links,
+      embeddedImages,
+      renderedPromise,
+    };
+  } finally {
+    page.cleanup();
+  }
+};
+
 /** Loads and extracts a PDF into our pure `PdfDocument` model. */
 export const loadPdf = async (bytes: Uint8Array, options: LoadPdfOptions): Promise<PdfDocument> => {
   if (!hasPdfHeader(bytes)) {
     throw new ConversionError("invalid-pdf", "This file is not a valid PDF document.");
   }
 
-  const task = openPdfDocument(bytes);
+  const useVectorPages =
+    options.renderPages &&
+    resolveOptimizeFileSize(options) &&
+    resolvePageFormat(options) === "auto";
+
+  const task = openPdfDocument(bytes, {
+    ...(options.transferOwnership === undefined
+      ? {}
+      : { transferOwnership: options.transferOwnership }),
+    extractFonts: useVectorPages,
+  });
   let doc: PDFDocumentProxy;
   try {
     doc = await task.promise;
@@ -707,6 +1214,17 @@ export const loadPdf = async (bytes: Uint8Array, options: LoadPdfOptions): Promi
     await task.destroy().catch(() => undefined);
     throw classifyLoadError(error);
   }
+
+  const needsCanvas =
+    typeof OffscreenCanvas !== "undefined" && (options.renderPages || options.renderCoverPage);
+  const needsPixelRead =
+    options.trimMargins ||
+    resolveOptimizeFileSize(options) ||
+    resolvePageFormat(options) === "auto";
+  const pool = needsCanvas
+    ? createOffscreenCanvasPool(options.renderPages ? 2 : 1, needsPixelRead)
+    : undefined;
+  const fontRegistry = useVectorPages ? createVectorFontRegistry() : undefined;
 
   try {
     if (doc.numPages === 0) {
@@ -722,54 +1240,70 @@ export const loadPdf = async (bytes: Uint8Array, options: LoadPdfOptions): Promi
     const pageLabels =
       rawLabels !== null && rawLabels.length === doc.numPages ? rawLabels : undefined;
 
-    const pages: PdfPage[] = [];
-    for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber++) {
-      // Sequential page processing bounds peak canvas memory on large books.
-      // oxlint-disable-next-line no-await-in-loop
-      const page = await doc.getPage(pageNumber);
-      try {
-        const baseViewport = page.getViewport({ scale: 1 });
-        // oxlint-disable-next-line no-await-in-loop
-        const opList = await page.getOperatorList();
-        // oxlint-disable-next-line no-await-in-loop
-        const textItems = await extractTextItems(page, baseViewport, opList);
-        const links = options.extractLinks
-          ? // oxlint-disable-next-line no-await-in-loop
-            await extractLinks(doc, page, baseViewport)
-          : [];
-        const embeddedImages = options.extractEmbeddedImages
-          ? // oxlint-disable-next-line no-await-in-loop
-            await extractEmbeddedImages(
-              page,
-              baseViewport,
-              opList,
-              pageNumber - 1,
-              options.imageQuality,
-            )
-          : [];
-        const shouldRender = options.renderPages || (options.renderCoverPage && pageNumber === 1);
-        const rendered = shouldRender
-          ? // oxlint-disable-next-line no-await-in-loop
-            await renderPageToImage(doc, page, baseViewport, options)
-          : undefined;
+    const drafts: (ExtractedPageDraft | undefined)[] = Array.from({ length: doc.numPages });
 
-        pages.push({
-          index: pageNumber - 1,
-          width: baseViewport.width,
-          height: baseViewport.height,
-          textItems,
-          links,
-          embeddedImages,
-          rendered,
-        });
-      } finally {
-        page.cleanup();
+    if (options.renderPages) {
+      // Fixed-layout mode: sequential render with 2-slot ping-pong async encoding overlap.
+      for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber++) {
+        // oxlint-disable-next-line no-await-in-loop
+        drafts[pageNumber - 1] = await extractOnePage(doc, pageNumber, options, pool, fontRegistry);
+        options.onProgress?.(pageNumber / doc.numPages);
       }
-      options.onProgress?.(pageNumber / doc.numPages);
+    } else {
+      // Reflowable mode: bounded worker pool keeps CPU saturated while bounding memory.
+      let nextPage = 1;
+      let completed = 0;
+      const worker = async (): Promise<void> => {
+        while (nextPage <= doc.numPages) {
+          const current = nextPage;
+          nextPage += 1;
+          // oxlint-disable-next-line no-await-in-loop
+          drafts[current - 1] = await extractOnePage(doc, current, options, pool, fontRegistry);
+          completed += 1;
+          options.onProgress?.(completed / doc.numPages);
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(REFLOW_CONCURRENCY, doc.numPages) }, () => worker()),
+      );
     }
 
-    return { metadata, outline, pageLabels, pages };
+    const pages: PdfPage[] = await Promise.all(
+      drafts.map(async (draft, index): Promise<PdfPage> => {
+        if (draft === undefined) {
+          return {
+            index,
+            width: 1,
+            height: 1,
+            textItems: [],
+            links: [],
+            embeddedImages: [],
+            rendered: undefined,
+          };
+        }
+        return {
+          index: draft.index,
+          width: draft.width,
+          height: draft.height,
+          textItems: draft.textItems,
+          links: draft.links,
+          embeddedImages: draft.embeddedImages,
+          rendered: await draft.renderedPromise,
+        };
+      }),
+    );
+
+    const fonts = fontRegistry?.fonts();
+    return {
+      metadata,
+      outline,
+      pageLabels,
+      pages,
+      ...(fonts !== undefined && fonts.length > 0 ? { fonts } : {}),
+    };
   } finally {
+    await pool?.drain().catch(() => undefined);
+    pool?.destroy();
     await task.destroy().catch(() => undefined);
   }
 };

@@ -49,14 +49,27 @@ const groupIntoLines = (items: readonly PdfTextItem[], pageIndex: number): TextL
 
   const buckets: PdfTextItem[][] = [];
   for (const item of visible) {
-    const match = buckets.find((bucket) => {
-      const anchor = bucket[0];
-      if (anchor === undefined) {
-        return false;
+    // Since `visible` is sorted ascending by `y` and every tolerance is bounded by
+    // `max(2, item.fontSize * 0.45)`, scanning backward from the tail stops immediately
+    // once `anchor.y` falls outside `maxTolerance` — O(L) instead of O(L^2) while
+    // preserving earliest-bucket tie-breaking.
+    const maxTolerance = Math.max(2, item.fontSize * 0.45);
+    let match: PdfTextItem[] | undefined;
+    for (let i = buckets.length - 1; i >= 0; i--) {
+      const bucket = buckets[i];
+      const anchor = bucket?.[0];
+      if (bucket === undefined || anchor === undefined) {
+        continue;
+      }
+      const deltaY = item.y - anchor.y;
+      if (deltaY > maxTolerance) {
+        break;
       }
       const tolerance = Math.max(2, Math.min(anchor.fontSize, item.fontSize) * 0.45);
-      return Math.abs(item.y - anchor.y) <= tolerance;
-    });
+      if (deltaY <= tolerance) {
+        match = bucket;
+      }
+    }
     if (match === undefined) {
       buckets.push([item]);
     } else {

@@ -5,6 +5,7 @@ import {
   DEFAULT_PDF_TO_EPUB_SETTINGS,
   effectiveReflowTextPercent,
   EPUB_FONT_FAMILIES,
+  PAGE_IMAGE_FORMATS,
   PAGE_SPREADS,
   parsePdfToEpubSettings,
   PDF_EPUB_LAYOUT_MODES,
@@ -27,6 +28,7 @@ const settingsLike = fc.record(
   {
     layout: fc.oneof(fc.constantFrom(...keysOf(PDF_EPUB_LAYOUT_MODES)), fc.anything()),
     resolution: fc.oneof(fc.constantFrom(...keysOf(RENDER_RESOLUTIONS)), fc.anything()),
+    pageFormat: fc.oneof(fc.constantFrom(...keysOf(PAGE_IMAGE_FORMATS)), fc.anything()),
     spread: fc.oneof(fc.constantFrom(...keysOf(PAGE_SPREADS)), fc.anything()),
     trimMargins: fc.anything(),
     trimPaddingMm: fc.oneof(fc.double(), fc.anything()),
@@ -44,6 +46,7 @@ const settingsLike = fc.record(
     splitChapters: fc.anything(),
     includeImages: fc.anything(),
     imageQuality: fc.oneof(fc.constantFrom(...keysOf(IMAGE_QUALITIES)), fc.string()),
+    optimizeFileSize: fc.anything(),
     includeCover: fc.boolean(),
     includeToc: fc.anything(),
   },
@@ -54,6 +57,8 @@ describe("parsePdfToEpubSettings", () => {
   it("defaults to preserving the original PDF look", () => {
     expect(DEFAULT_PDF_TO_EPUB_SETTINGS).toMatchObject({
       layout: "original",
+      pageFormat: "auto",
+      optimizeFileSize: true,
       selectableText: true,
       preserveLinks: true,
       trimMargins: false,
@@ -79,6 +84,7 @@ describe("parsePdfToEpubSettings", () => {
     const settings = parsePdfToEpubSettings(input);
     expect(keysOf(PDF_EPUB_LAYOUT_MODES)).toContain(settings.layout);
     expect(keysOf(RENDER_RESOLUTIONS)).toContain(settings.resolution);
+    expect(keysOf(PAGE_IMAGE_FORMATS)).toContain(settings.pageFormat);
     expect(keysOf(PAGE_SPREADS)).toContain(settings.spread);
     expect(keysOf(EPUB_FONT_FAMILIES)).toContain(settings.fontFamily);
     expect(keysOf(TEXT_ALIGNMENTS)).toContain(settings.textAlign);

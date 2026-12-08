@@ -21,6 +21,7 @@ import type { PdfToEpubSettings } from "@/core/pdf-to-epub-settings";
 import {
   DEFAULT_PDF_TO_EPUB_SETTINGS,
   EPUB_FONT_FAMILIES,
+  PAGE_IMAGE_FORMATS,
   PAGE_SPREADS,
   PDF_EPUB_LAYOUT_MODES,
   pdfToEpubSettingsKey,
@@ -46,6 +47,7 @@ import {
 
 const LAYOUT_OPTIONS = optionsFrom(PDF_EPUB_LAYOUT_MODES);
 const RESOLUTION_OPTIONS = optionsFrom(RENDER_RESOLUTIONS);
+const PAGE_FORMAT_OPTIONS = optionsFrom(PAGE_IMAGE_FORMATS);
 const SPREAD_OPTIONS = optionsFrom(PAGE_SPREADS);
 const FONT_OPTIONS = optionsFrom(EPUB_FONT_FAMILIES);
 const ALIGN_OPTIONS = optionsFrom(TEXT_ALIGNMENTS);
@@ -301,7 +303,15 @@ export const PdfToEpubSettingsPanel = ({ settings, onChange }: PdfToEpubSettings
           <FieldSet>
             <FieldLegend>Content</FieldLegend>
             <FieldGroup>
-              {original ? null : (
+              {original ? (
+                <SegmentedSetting
+                  label="Page format"
+                  value={settings.pageFormat}
+                  options={PAGE_FORMAT_OPTIONS}
+                  description={PAGE_IMAGE_FORMATS[settings.pageFormat].description}
+                  onChange={set("pageFormat")}
+                />
+              ) : (
                 <SwitchSetting
                   label="Images"
                   description="Extract embedded figures and illustrations from PDF pages."
@@ -315,6 +325,16 @@ export const PdfToEpubSettingsPanel = ({ settings, onChange }: PdfToEpubSettings
                 options={IMAGE_OPTIONS}
                 disabled={!original && !settings.includeImages && !settings.includeCover}
                 onChange={set("imageQuality")}
+              />
+              <SwitchSetting
+                label="Optimize file size"
+                description={
+                  original
+                    ? "Preserves vector text & graphics where possible, trims blank whitespace, and shares duplicate assets."
+                    : "Compresses monochrome diagrams as compact PNG and shares repeated figures."
+                }
+                checked={settings.optimizeFileSize}
+                onChange={set("optimizeFileSize")}
               />
               <SwitchSetting
                 label="Cover image"

@@ -75,6 +75,23 @@ export const PAGE_SPREADS = {
 
 export type PageSpreadId = keyof typeof PAGE_SPREADS;
 
+export const PAGE_IMAGE_FORMATS = {
+  auto: {
+    label: "Auto",
+    description: "Crisp vector pages with embedded fonts; compact PNG/JPEG for scans & photos",
+  },
+  jpeg: {
+    label: "JPEG",
+    description: "Rasterize every page as JPEG (maximum reader compatibility)",
+  },
+  png: {
+    label: "PNG",
+    description: "Lossless PNG for every page (largest file)",
+  },
+} as const satisfies Record<string, { readonly label: string; readonly description: string }>;
+
+export type PageImageFormatId = keyof typeof PAGE_IMAGE_FORMATS;
+
 export const EPUB_FONT_FAMILIES = {
   reader: { label: "Reader", description: "Use the e-reader's own font" },
   serif: { label: "Serif", description: "Classic book serif" },
@@ -89,6 +106,7 @@ export type PdfToEpubSettings = {
   readonly layout: PdfEpubLayoutModeId;
   // Fixed-layout ("original") customisations
   readonly resolution: RenderResolutionId;
+  readonly pageFormat: PageImageFormatId;
   readonly spread: PageSpreadId;
   readonly trimMargins: boolean;
   readonly trimPaddingMm: number;
@@ -108,6 +126,7 @@ export type PdfToEpubSettings = {
   // Content customisations (shared with EPUB → PDF mental model)
   readonly includeImages: boolean;
   readonly imageQuality: ImageQualityId;
+  readonly optimizeFileSize: boolean;
   readonly includeCover: boolean;
   readonly includeToc: boolean;
 };
@@ -115,6 +134,7 @@ export type PdfToEpubSettings = {
 export const DEFAULT_PDF_TO_EPUB_SETTINGS: PdfToEpubSettings = {
   layout: "original",
   resolution: "high",
+  pageFormat: "auto",
   spread: "auto",
   trimMargins: false,
   trimPaddingMm: 5,
@@ -132,6 +152,7 @@ export const DEFAULT_PDF_TO_EPUB_SETTINGS: PdfToEpubSettings = {
   splitChapters: true,
   includeImages: true,
   imageQuality: "balanced",
+  optimizeFileSize: true,
   includeCover: true,
   includeToc: true,
 };
@@ -165,6 +186,7 @@ export const parsePdfToEpubSettings = (input: unknown): PdfToEpubSettings => {
   return {
     layout: pick(PDF_EPUB_LAYOUT_MODES, source["layout"], defaults.layout),
     resolution: pick(RENDER_RESOLUTIONS, source["resolution"], defaults.resolution),
+    pageFormat: pick(PAGE_IMAGE_FORMATS, source["pageFormat"], defaults.pageFormat),
     spread: pick(PAGE_SPREADS, source["spread"], defaults.spread),
     trimMargins: booleanOr(source["trimMargins"], defaults.trimMargins),
     trimPaddingMm: clampToRange(
@@ -186,6 +208,7 @@ export const parsePdfToEpubSettings = (input: unknown): PdfToEpubSettings => {
     splitChapters: booleanOr(source["splitChapters"], defaults.splitChapters),
     includeImages: booleanOr(source["includeImages"], defaults.includeImages),
     imageQuality: pick(IMAGE_QUALITIES, source["imageQuality"], defaults.imageQuality),
+    optimizeFileSize: booleanOr(source["optimizeFileSize"], defaults.optimizeFileSize),
     includeCover: booleanOr(source["includeCover"], defaults.includeCover),
     includeToc: booleanOr(source["includeToc"], defaults.includeToc),
   };

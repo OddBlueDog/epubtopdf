@@ -17,6 +17,10 @@ const DEFAULT_WHITE_THRESHOLD = 248;
 /** Minimum fraction of page dimension kept even on nearly blank pages to avoid bizarre aspect ratios. */
 const MIN_CROP_RATIO = 0.25;
 
+/** Endian-independent 32-bit values for opaque white (255,255,255,255) and fully transparent (0,0,0,0). */
+const OPAQUE_WHITE_U32 = 0xffff_ffff;
+const TRANSPARENT_U32 = 0x0000_0000;
+
 const isContentPixel = (rgba: Uint8ClampedArray, offset: number, threshold: number): boolean => {
   const alpha = rgba[offset + 3] ?? 255;
   if (alpha < 10) {
@@ -28,8 +32,57 @@ const isContentPixel = (rgba: Uint8ClampedArray, offset: number, threshold: numb
   return r < threshold || g < threshold || b < threshold;
 };
 
+const isContentAt = (
+  rgba: Uint8ClampedArray,
+  pixels32: Uint32Array | undefined,
+  pixelIndex: number,
+  threshold: number,
+): boolean => {
+  if (pixels32 !== undefined) {
+    const packed = pixels32[pixelIndex];
+    if (packed === OPAQUE_WHITE_U32 || packed === TRANSPARENT_U32) {
+      return false;
+    }
+  }
+  return isContentPixel(rgba, pixelIndex * 4, threshold);
+};
+
+const rowHasContent = (
+  rgba: Uint8ClampedArray,
+  pixels32: Uint32Array | undefined,
+  y: number,
+  width: number,
+  threshold: number,
+): boolean => {
+  const rowStart = y * width;
+  for (let x = 0; x < width; x++) {
+    if (isContentAt(rgba, pixels32, rowStart + x, threshold)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const colHasContent = (
+  rgba: Uint8ClampedArray,
+  pixels32: Uint32Array | undefined,
+  x: number,
+  top: number,
+  bottom: number,
+  width: number,
+  threshold: number,
+): boolean => {
+  for (let y = top; y <= bottom; y++) {
+    if (isContentAt(rgba, pixels32, y * width + x, threshold)) {
+      return true;
+    }
+  }
+  return false;
+};
+
 /**
- * Finds the tight pixel bounding box of non-white content in an RGBA buffer.
+ * Finds the tight pixel bounding box of non-white content in an RGBA buffer by scanning inward
+ * from all four edges with a 32-bit fast path for white/transparent pixels.
  * Returns `undefined` when the entire image is blank/white.
  */
 export const findRgbaContentBounds = (
@@ -42,34 +95,46 @@ export const findRgbaContentBounds = (
     return undefined;
   }
 
-  let top = height;
-  let bottom = -1;
-  let left = width;
-  let right = -1;
+  const pixels32 =
+    rgba.byteOffset % 4 === 0
+      ? new Uint32Array(rgba.buffer, rgba.byteOffset, width * height)
+      : undefined;
 
+  let top = -1;
   for (let y = 0; y < height; y++) {
-    const rowOffset = y * width * 4;
-    for (let x = 0; x < width; x++) {
-      if (isContentPixel(rgba, rowOffset + x * 4, whiteThreshold)) {
-        if (y < top) {
-          top = y;
-        }
-        if (y > bottom) {
-          bottom = y;
-        }
-        if (x < left) {
-          left = x;
-        }
-        if (x > right) {
-          right = x;
-        }
-      }
+    if (rowHasContent(rgba, pixels32, y, width, whiteThreshold)) {
+      top = y;
+      break;
+    }
+  }
+  if (top === -1) {
+    return undefined;
+  }
+
+  let bottom = top;
+  for (let y = height - 1; y > top; y--) {
+    if (rowHasContent(rgba, pixels32, y, width, whiteThreshold)) {
+      bottom = y;
+      break;
     }
   }
 
-  if (bottom < top || right < left) {
-    return undefined;
+  let left = 0;
+  for (let x = 0; x < width; x++) {
+    if (colHasContent(rgba, pixels32, x, top, bottom, width, whiteThreshold)) {
+      left = x;
+      break;
+    }
   }
+
+  let right = left;
+  for (let x = width - 1; x > left; x--) {
+    if (colHasContent(rgba, pixels32, x, top, bottom, width, whiteThreshold)) {
+      right = x;
+      break;
+    }
+  }
+
   return { left, top, right: right + 1, bottom: bottom + 1 };
 };
 

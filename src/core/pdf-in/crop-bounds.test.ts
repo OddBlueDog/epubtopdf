@@ -29,6 +29,33 @@ const paintRect = (
   }
 };
 
+const naiveBounds = (rgba: Uint8ClampedArray, width: number, height: number) => {
+  let top = height;
+  let bottom = -1;
+  let left = width;
+  let right = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 4;
+      const a = rgba[offset + 3] ?? 255;
+      const ink =
+        a >= 10 &&
+        ((rgba[offset] ?? 255) < 248 ||
+          (rgba[offset + 1] ?? 255) < 248 ||
+          (rgba[offset + 2] ?? 255) < 248);
+      if (ink) {
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y);
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+      }
+    }
+  }
+  return bottom < top || right < left
+    ? undefined
+    : { left, top, right: right + 1, bottom: bottom + 1 };
+};
+
 describe("findRgbaContentBounds", () => {
   it("returns undefined for completely blank white pages", () => {
     expect(findRgbaContentBounds(whiteBuffer(40, 60), 40, 60)).toBeUndefined();
@@ -48,6 +75,44 @@ describe("findRgbaContentBounds", () => {
   it("ignores transparent pixels", () => {
     const rgba = new Uint8ClampedArray(20 * 20 * 4); // all 0 (alpha 0)
     expect(findRgbaContentBounds(rgba, 20, 20)).toBeUndefined();
+  });
+
+  it("handles unaligned byteOffset views cleanly", () => {
+    const backing = new Uint8ClampedArray(1 + 10 * 10 * 4).fill(255);
+    const unaligned = backing.subarray(1);
+    paintRect(unaligned, 10, 2, 3, 7, 8);
+    expect(findRgbaContentBounds(unaligned, 10, 10)).toEqual({
+      left: 2,
+      top: 3,
+      right: 7,
+      bottom: 8,
+    });
+  });
+
+  test.prop([
+    fc.integer({ min: 1, max: 24 }),
+    fc.integer({ min: 1, max: 24 }),
+    fc.array(
+      fc.record({
+        x: fc.integer({ min: 0, max: 23 }),
+        y: fc.integer({ min: 0, max: 23 }),
+        r: fc.constantFrom(0, 120, 247, 248, 255),
+        g: fc.constantFrom(0, 200, 248, 255),
+        b: fc.constantFrom(0, 247, 255),
+        a: fc.constantFrom(0, 9, 10, 255),
+      }),
+      { maxLength: 30 },
+    ),
+  ])("edge-inward 32-bit scan matches naive full scan on arbitrary RGBA images", (w, h, dots) => {
+    const rgba = whiteBuffer(w, h);
+    for (const dot of dots) {
+      const offset = ((dot.y % h) * w + (dot.x % w)) * 4;
+      rgba[offset] = dot.r;
+      rgba[offset + 1] = dot.g;
+      rgba[offset + 2] = dot.b;
+      rgba[offset + 3] = dot.a;
+    }
+    expect(findRgbaContentBounds(rgba, w, h)).toEqual(naiveBounds(rgba, w, h));
   });
 });
 
