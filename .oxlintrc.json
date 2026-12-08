@@ -156,6 +156,24 @@
       }
     },
     {
+      "files": ["public/browser-check.js"],
+      "rules": {
+        "no-var": "off",
+        "no-unused-vars": "off",
+        "no-underscore-dangle": "off",
+        "unicorn/consistent-function-scoping": "off",
+        "unicorn/prefer-dom-node-append": "off",
+        "unicorn/prefer-dom-node-remove": "off",
+        "unicorn/prefer-query-selector": "off",
+        "typescript/prefer-nullish-coalescing": "off",
+        "typescript/no-unsafe-argument": "off",
+        "typescript/no-unsafe-assignment": "off",
+        "typescript/no-unsafe-call": "off",
+        "typescript/no-unsafe-member-access": "off",
+        "typescript/no-unsafe-return": "off"
+      }
+    },
+    {
       "files": ["vitest.config.ts"],
       "rules": {
         "import/no-default-export": "off"
