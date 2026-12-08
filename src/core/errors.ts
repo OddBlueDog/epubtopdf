@@ -5,6 +5,9 @@ export type ConversionErrorCode =
   | "missing-package"
   | "empty-book"
   | "drm-protected"
+  | "invalid-pdf"
+  | "password-protected"
+  | "empty-pdf"
   | "render-failed"
   | "cancelled";
 

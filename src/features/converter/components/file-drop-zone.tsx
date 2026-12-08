@@ -2,18 +2,28 @@ import { FileUpIcon } from "lucide-react";
 import type { DragEvent } from "react";
 import { useRef, useState } from "react";
 
+import { Badge } from "@/components/ui/badge";
+import type { ConversionDirection } from "@/core/conversion-direction";
+import { CONVERSION_DIRECTIONS } from "@/core/conversion-direction";
 import { cn } from "@/lib/utils";
 
 type FileDropZoneProps = {
+  readonly direction: ConversionDirection;
   readonly onFiles: (files: readonly File[]) => void;
   readonly compact?: boolean;
 };
 
+const ACCEPT_BY_DIRECTION: Readonly<Record<ConversionDirection, string>> = {
+  "epub-to-pdf": ".epub,application/epub+zip",
+  "pdf-to-epub": ".pdf,application/pdf",
+};
+
 const hasFiles = (event: DragEvent): boolean => event.dataTransfer.types.includes("Files");
 
-export const FileDropZone = ({ onFiles, compact = false }: FileDropZoneProps) => {
+export const FileDropZone = ({ direction, onFiles, compact = false }: FileDropZoneProps) => {
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
+  const descriptor = CONVERSION_DIRECTIONS[direction];
 
   return (
     <>
@@ -52,6 +62,9 @@ export const FileDropZone = ({ onFiles, compact = false }: FileDropZoneProps) =>
           onFiles([...event.dataTransfer.files]);
         }}
       >
+        <Badge variant="secondary" className="font-mono text-[11px] tracking-wide">
+          {descriptor.label}
+        </Badge>
         <span
           className={cn(
             "flex items-center justify-center rounded-full bg-primary/5 text-primary ring-8 ring-primary/[0.03] transition-transform group-hover:scale-105",
@@ -62,7 +75,7 @@ export const FileDropZone = ({ onFiles, compact = false }: FileDropZoneProps) =>
         </span>
         <span className="flex flex-col gap-1">
           <span className={cn("font-medium", compact ? "text-sm" : "text-base")}>
-            {dragging ? "Drop to add" : "Drop EPUB files here"}
+            {dragging ? "Drop to add" : `Drop ${descriptor.inputFormat} files here`}
           </span>
           <span className="text-sm text-muted-foreground">
             or{" "}
@@ -74,7 +87,7 @@ export const FileDropZone = ({ onFiles, compact = false }: FileDropZoneProps) =>
       <input
         ref={input}
         type="file"
-        accept=".epub,application/epub+zip"
+        accept={ACCEPT_BY_DIRECTION[direction]}
         multiple
         hidden
         onChange={(event) => {

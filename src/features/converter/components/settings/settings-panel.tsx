@@ -100,7 +100,7 @@ export const SettingsPanel = ({ settings, onChange }: SettingsPanelProps) => {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Output settings</CardTitle>
+        <CardTitle>PDF output settings</CardTitle>
         <CardDescription>Applied to new conversions.</CardDescription>
         <CardAction>
           <Button

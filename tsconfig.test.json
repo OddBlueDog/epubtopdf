@@ -8,5 +8,5 @@
     "jsx": "react-jsx"
   },
   "include": ["src"],
-  "exclude": ["src/worker/convert.worker.ts"]
+  "exclude": ["src/worker/convert.worker.ts", "src/worker/pdf-to-epub.worker.ts"]
 }

@@ -9,9 +9,11 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
+import type { ConversionDirection } from "@/core/conversion-direction";
+import { CONVERSION_DIRECTIONS } from "@/core/conversion-direction";
 import { formatBytes, formatDuration } from "@/features/converter/lib/files";
 import type { JobStatus } from "@/features/converter/model/job";
-import { STAGE_LABELS } from "@/features/converter/model/job";
+import { STAGE_LABELS_BY_DIRECTION } from "@/features/converter/model/job";
 
 export const JobStatusBadge = ({
   status,
@@ -48,12 +50,23 @@ export const JobStatusBadge = ({
         </Badge>
       );
     case "failed":
-      return status.code === "drm-protected" ? (
-        <Badge variant="outline">
-          <LockIcon />
-          DRM-protected
-        </Badge>
-      ) : (
+      if (status.code === "drm-protected") {
+        return (
+          <Badge variant="outline">
+            <LockIcon />
+            DRM-protected
+          </Badge>
+        );
+      }
+      if (status.code === "password-protected") {
+        return (
+          <Badge variant="outline">
+            <LockIcon />
+            Password-protected
+          </Badge>
+        );
+      }
+      return (
         <Badge variant="destructive">
           <AlertCircleIcon />
           Failed
@@ -64,9 +77,11 @@ export const JobStatusBadge = ({
 
 /** Secondary line under the file name: progress, result details or error. */
 export const JobStatusDetail = ({
+  direction,
   status,
   fileSize,
 }: {
+  readonly direction: ConversionDirection;
   readonly status: JobStatus;
   readonly fileSize: number;
 }) => {
@@ -76,7 +91,7 @@ export const JobStatusDetail = ({
     case "converting":
       return (
         <span className="flex w-full flex-col gap-1.5">
-          <span>{STAGE_LABELS[status.stage]}…</span>
+          <span>{STAGE_LABELS_BY_DIRECTION[direction][status.stage]}…</span>
           <Progress
             value={status.progress * 100}
             className="h-1"
@@ -86,10 +101,11 @@ export const JobStatusDetail = ({
       );
     case "done": {
       const byline = status.authors.length > 0 ? `${status.authors.join(", ")} · ` : "";
+      const format = CONVERSION_DIRECTIONS[direction].outputFormat;
       return (
         <span>
           {byline}
-          {formatBytes(fileSize)} → {formatBytes(status.pdf.size)} PDF ·{" "}
+          {formatBytes(fileSize)} → {formatBytes(status.output.size)} {format} ·{" "}
           {formatDuration(status.durationMs)}
         </span>
       );

@@ -1,8 +1,10 @@
 import { zipSync } from "fflate";
 
+import type { ConversionDirection } from "@/core/conversion-direction";
 import type { CompletedJob } from "@/features/converter/model/job";
 
 const EPUB_EXTENSION = /\.epub$/iu;
+const PDF_EXTENSION = /\.pdf$/iu;
 // Control characters are deliberately matched: they are invalid in file names.
 // oxlint-disable-next-line no-control-regex
 const UNSAFE_FILENAME_CHARS = /[\\/:*?"<>|\u0000-\u001F]+/gu;
@@ -10,10 +12,25 @@ const UNSAFE_FILENAME_CHARS = /[\\/:*?"<>|\u0000-\u001F]+/gu;
 export const isEpubFile = (file: File): boolean =>
   EPUB_EXTENSION.test(file.name) || file.type === "application/epub+zip";
 
-export const pdfFileName = (epubName: string): string => {
-  const base = epubName.replace(EPUB_EXTENSION, "").replaceAll(UNSAFE_FILENAME_CHARS, "_").trim();
-  return `${base === "" ? "book" : base}.pdf`;
+export const isPdfFile = (file: File): boolean =>
+  PDF_EXTENSION.test(file.name) || file.type === "application/pdf";
+
+export const isFileForDirection = (file: File, direction: ConversionDirection): boolean =>
+  direction === "epub-to-pdf" ? isEpubFile(file) : isPdfFile(file);
+
+const safeBaseName = (fileName: string, extension: RegExp): string => {
+  const base = fileName.replace(extension, "").replaceAll(UNSAFE_FILENAME_CHARS, "_").trim();
+  return base === "" ? "book" : base;
 };
+
+export const pdfFileName = (epubName: string): string =>
+  `${safeBaseName(epubName, EPUB_EXTENSION)}.pdf`;
+
+export const epubFileName = (pdfName: string): string =>
+  `${safeBaseName(pdfName, PDF_EXTENSION)}.epub`;
+
+export const outputFileName = (sourceName: string, direction: ConversionDirection): string =>
+  direction === "epub-to-pdf" ? pdfFileName(sourceName) : epubFileName(sourceName);
 
 export const formatBytes = (bytes: number): string => {
   const units = ["B", "KB", "MB", "GB"] as const;
@@ -53,23 +70,30 @@ export const openBlob = (blob: Blob): void => {
 };
 
 /** Appends " (2)", " (3)", … to repeated names so archive entries never collide (case-insensitively). */
-const uniqueNames = (names: readonly string[]): string[] => {
+const uniqueNames = (names: readonly string[], extension: ".pdf" | ".epub"): string[] => {
   const taken = new Set<string>();
   return names.map((name) => {
     let candidate = name;
     for (let counter = 2; taken.has(candidate.toLowerCase()); counter++) {
-      candidate = name.replace(/\.pdf$/u, ` (${counter}).pdf`);
+      candidate = `${name.slice(0, -extension.length)} (${counter})${extension}`;
     }
     taken.add(candidate.toLowerCase());
     return candidate;
   });
 };
 
-/** Bundles finished PDFs into a ZIP. PDFs are already compressed, so entries are stored as-is. */
-export const zipPdfs = async (jobs: readonly CompletedJob[]): Promise<Blob> => {
-  const names = uniqueNames(jobs.map((job) => pdfFileName(job.file.name)));
+/** Bundles finished outputs (PDFs or EPUBs) into a ZIP. Both formats are already compressed. */
+export const zipOutputs = async (
+  jobs: readonly CompletedJob[],
+  direction: ConversionDirection,
+): Promise<Blob> => {
+  const extension = direction === "epub-to-pdf" ? ".pdf" : ".epub";
+  const names = uniqueNames(
+    jobs.map((job) => outputFileName(job.file.name, direction)),
+    extension,
+  );
   const contents = await Promise.all(
-    jobs.map(async (job) => new Uint8Array(await job.status.pdf.arrayBuffer())),
+    jobs.map(async (job) => new Uint8Array(await job.status.output.arrayBuffer())),
   );
   const archive = zipSync(
     Object.fromEntries(
@@ -78,3 +102,6 @@ export const zipPdfs = async (jobs: readonly CompletedJob[]): Promise<Blob> => {
   );
   return new Blob([archive], { type: "application/zip" });
 };
+
+export const zipPdfs = (jobs: readonly CompletedJob[]): Promise<Blob> =>
+  zipOutputs(jobs, "epub-to-pdf");

@@ -1,21 +1,22 @@
+import type { ConversionDirection } from "@/core/conversion-direction";
 import type { ConversionStage } from "@/core/convert";
-import type { ConversionSettings } from "@/core/settings";
 import type { ConversionJob, JobId, JobStatus } from "@/features/converter/model/job";
 
-export type QueueState = {
-  readonly jobs: readonly ConversionJob[];
+export type QueueState<S = unknown> = {
+  readonly jobs: readonly ConversionJob<S>[];
 };
 
-export type QueueAction =
+export type QueueAction<S = unknown> =
   | {
       readonly type: "add";
+      readonly direction: ConversionDirection;
       readonly jobs: readonly { readonly id: JobId; readonly file: File }[];
-      readonly settings: ConversionSettings;
+      readonly settings: S;
     }
   | {
       readonly type: "requeue";
       readonly ids: readonly JobId[];
-      readonly settings: ConversionSettings;
+      readonly settings: S;
     }
   | { readonly type: "started"; readonly id: JobId }
   | {
@@ -24,30 +25,31 @@ export type QueueAction =
       readonly stage: ConversionStage;
       readonly progress: number;
     }
-  | { readonly type: "finished"; readonly id: JobId; readonly status: JobStatus }
+  | { readonly type: "finished"; readonly id: JobId; readonly status: JobStatus<S> }
   | { readonly type: "remove"; readonly ids: readonly JobId[] }
   | { readonly type: "select"; readonly id: JobId; readonly selected: boolean }
   | { readonly type: "selectAll"; readonly selected: boolean };
 
-export const INITIAL_QUEUE: QueueState = { jobs: [] };
+export const createInitialQueue = <S>(): QueueState<S> => ({ jobs: [] });
 
-const updateJob = (
-  state: QueueState,
+const updateJob = <S>(
+  state: QueueState<S>,
   id: JobId,
-  update: (job: ConversionJob) => ConversionJob,
-): QueueState => ({
+  update: (job: ConversionJob<S>) => ConversionJob<S>,
+): QueueState<S> => ({
   jobs: state.jobs.map((job) => (job.id === id ? update(job) : job)),
 });
 
-/** Pure state transitions for the conversion queue. Side effects live in `useConversionQueue`. */
-export const queueReducer = (state: QueueState, action: QueueAction): QueueState => {
+/** Pure state transitions for a conversion queue. Side effects live in `useConversionQueue`. */
+export const queueReducer = <S>(state: QueueState<S>, action: QueueAction<S>): QueueState<S> => {
   switch (action.type) {
     case "add":
       return {
         jobs: [
           ...state.jobs,
-          ...action.jobs.map(({ id, file }): ConversionJob => ({
+          ...action.jobs.map(({ id, file }): ConversionJob<S> => ({
             id,
+            direction: action.direction,
             file,
             selected: true,
             status: { kind: "queued", settings: action.settings },

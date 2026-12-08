@@ -10,6 +10,7 @@
   "include": ["src"],
   "exclude": [
     "src/worker/convert.worker.ts",
+    "src/worker/pdf-to-epub.worker.ts",
     "src/worker/font-assets.ts",
     "src/**/*.test.ts",
     "src/test"

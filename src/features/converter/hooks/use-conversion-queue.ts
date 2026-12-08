@@ -1,14 +1,11 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 
 import { ConversionError } from "@/core/errors";
-import type { ConversionSettings } from "@/core/settings";
-import { settingsKey } from "@/core/settings";
+import type { ConversionAdapter } from "@/features/converter/lib/adapters";
 import type { ConversionTask } from "@/features/converter/lib/convert-in-worker";
-import { convertInWorker } from "@/features/converter/lib/convert-in-worker";
-import { isEpubFile } from "@/features/converter/lib/files";
 import type { CompletedJob, ConversionJob, JobId, JobStatus } from "@/features/converter/model/job";
 import { isActive, isCompleted } from "@/features/converter/model/job";
-import { INITIAL_QUEUE, queueReducer } from "@/features/converter/model/queue-reducer";
+import { createInitialQueue, queueReducer } from "@/features/converter/model/queue-reducer";
 
 /** Each conversion is CPU-heavy; a couple in parallel keeps the UI responsive. */
 const MAX_CONCURRENT = Math.max(
@@ -16,14 +13,17 @@ const MAX_CONCURRENT = Math.max(
   Math.min(3, Math.floor((navigator.hardwareConcurrency || 2) / 2)),
 );
 
-export type ConversionQueue = {
-  readonly jobs: readonly ConversionJob[];
-  readonly completed: readonly CompletedJob[];
+export type ConversionQueue<S = unknown> = {
+  readonly jobs: readonly ConversionJob<S>[];
+  readonly completed: readonly CompletedJob<S>[];
   /** Completed jobs whose output was produced with different settings than the current ones. */
-  readonly outdated: readonly CompletedJob[];
+  readonly outdated: readonly CompletedJob<S>[];
   readonly activeCount: number;
-  /** Adds files, returning how many were rejected for not being EPUBs. */
-  readonly addFiles: (files: readonly File[]) => { readonly rejected: number };
+  /** Adds matching files, returning how many were rejected for having the wrong format. */
+  readonly addFiles: (files: readonly File[]) => {
+    readonly accepted: number;
+    readonly rejected: number;
+  };
   readonly reconvert: (ids: readonly JobId[]) => void;
   readonly remove: (ids: readonly JobId[]) => void;
   readonly setSelected: (id: JobId, selected: boolean) => void;
@@ -31,20 +31,21 @@ export type ConversionQueue = {
 };
 
 /** Waits for a task and maps its outcome to a final job status. Cancellation reports nothing. */
-const settle = async (
+const settle = async <S>(
   task: ConversionTask,
-  settings: ConversionSettings,
-  report: (status: JobStatus) => void,
+  settings: S,
+  computeSettingsKey: (settings: S) => string,
+  report: (status: JobStatus<S>) => void,
 ): Promise<void> => {
   const startedAt = performance.now();
   try {
-    const { pdf, title, authors } = await task.result;
+    const { output, title, authors } = await task.result;
     report({
       kind: "done",
-      pdf,
+      output,
       title,
       authors,
-      settingsKey: settingsKey(settings),
+      settingsKey: computeSettingsKey(settings),
       durationMs: performance.now() - startedAt,
     });
   } catch (error) {
@@ -59,8 +60,11 @@ const settle = async (
   }
 };
 
-export const useConversionQueue = (settings: ConversionSettings): ConversionQueue => {
-  const [state, dispatch] = useReducer(queueReducer, INITIAL_QUEUE);
+export const useConversionQueue = <S>(
+  settings: S,
+  adapter: ConversionAdapter<S>,
+): ConversionQueue<S> => {
+  const [state, dispatch] = useReducer(queueReducer<S>, undefined, createInitialQueue<S>);
   const tasks = useRef(new Map<JobId, ConversionTask>());
 
   // Scheduler: start queued jobs whenever a slot is free.
@@ -75,13 +79,13 @@ export const useConversionQueue = (settings: ConversionSettings): ConversionQueu
         continue;
       }
       const jobSettings = job.status.settings;
-      const task = convertInWorker(job.file, jobSettings, ({ stage, fraction }) => {
+      const task = adapter.runInWorker(job.file, jobSettings, ({ stage, fraction }) => {
         dispatch({ type: "progress", id: job.id, stage, progress: fraction });
       });
       tasks.current.set(job.id, task);
       dispatch({ type: "started", id: job.id });
 
-      void settle(task, jobSettings, (status) => {
+      void settle(task, jobSettings, adapter.settingsKey, (status) => {
         dispatch({ type: "finished", id: job.id, status });
       }).finally(() => {
         if (tasks.current.get(job.id) === task) {
@@ -89,7 +93,7 @@ export const useConversionQueue = (settings: ConversionSettings): ConversionQueu
         }
       });
     }
-  }, [state.jobs]);
+  }, [adapter, state.jobs]);
 
   // Terminate any running workers when the component unmounts.
   useEffect(() => {
@@ -111,17 +115,18 @@ export const useConversionQueue = (settings: ConversionSettings): ConversionQueu
 
   const addFiles = useCallback(
     (files: readonly File[]) => {
-      const accepted = files.filter((file) => isEpubFile(file));
+      const accepted = files.filter((file) => adapter.isAcceptedFile(file));
       if (accepted.length > 0) {
         dispatch({
           type: "add",
+          direction: adapter.direction,
           jobs: accepted.map((file) => ({ id: crypto.randomUUID(), file })),
           settings,
         });
       }
-      return { rejected: files.length - accepted.length };
+      return { accepted: accepted.length, rejected: files.length - accepted.length };
     },
-    [settings],
+    [adapter, settings],
   );
 
   const reconvert = useCallback(
@@ -148,7 +153,7 @@ export const useConversionQueue = (settings: ConversionSettings): ConversionQueu
     dispatch({ type: "selectAll", selected });
   }, []);
 
-  const currentKey = settingsKey(settings);
+  const currentKey = adapter.settingsKey(settings);
   const completed = useMemo(() => state.jobs.filter(isCompleted), [state.jobs]);
   const outdated = useMemo(
     () => completed.filter((job) => job.status.settingsKey !== currentKey),

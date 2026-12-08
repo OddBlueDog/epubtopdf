@@ -2,6 +2,7 @@ import {
   BookOpenIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  FileTextIcon,
   PrinterIcon,
   RotateCwIcon,
   XIcon,
@@ -14,7 +15,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Item, ItemActions, ItemContent, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { JobStatusBadge, JobStatusDetail } from "@/features/converter/components/job-status";
-import { downloadBlob, openBlob, pdfFileName } from "@/features/converter/lib/files";
+import { downloadBlob, openBlob, outputFileName } from "@/features/converter/lib/files";
 import type { ConversionJob, JobId } from "@/features/converter/model/job";
 import { isPermanentFailure } from "@/features/converter/model/job";
 
@@ -24,7 +25,7 @@ type JobListItemProps = {
   readonly onSelect: (id: JobId, selected: boolean) => void;
   readonly onRetry: (ids: readonly JobId[]) => void;
   readonly onRemove: (ids: readonly JobId[]) => void;
-  readonly onPrint: (job: ConversionJob) => void;
+  readonly onPrint?: (job: ConversionJob) => void;
 };
 
 const IconAction = ({
@@ -49,6 +50,7 @@ const IconAction = ({
 export const JobListItem = memo(
   ({ job, outdated, onSelect, onRetry, onRemove, onPrint }: JobListItemProps) => {
     const { status } = job;
+    const isPdfOutput = job.direction === "epub-to-pdf";
     const title =
       status.kind === "done" && status.title !== undefined ? status.title : job.file.name;
     const checkboxId = `select-${job.id}`;
@@ -64,7 +66,7 @@ export const JobListItem = memo(
           }}
         />
         <ItemMedia variant="icon" className="hidden sm:flex">
-          <BookOpenIcon />
+          {isPdfOutput ? <BookOpenIcon /> : <FileTextIcon />}
         </ItemMedia>
         <ItemContent className="min-w-0">
           <ItemTitle className="w-full">
@@ -73,26 +75,28 @@ export const JobListItem = memo(
             </label>
           </ItemTitle>
           <div className="truncate text-sm text-muted-foreground">
-            <JobStatusDetail status={status} fileSize={job.file.size} />
+            <JobStatusDetail direction={job.direction} status={status} fileSize={job.file.size} />
           </div>
         </ItemContent>
         <ItemActions className="gap-1">
           <JobStatusBadge status={status} outdated={outdated} />
           {status.kind === "done" ? (
             <>
-              <IconAction
-                label="Open in new tab"
-                onClick={() => {
-                  openBlob(status.pdf);
-                }}
-              >
-                <ExternalLinkIcon />
-              </IconAction>
+              {isPdfOutput ? (
+                <IconAction
+                  label="Open in new tab"
+                  onClick={() => {
+                    openBlob(status.output);
+                  }}
+                >
+                  <ExternalLinkIcon />
+                </IconAction>
+              ) : null}
               <Button
                 size="sm"
                 variant={outdated ? "outline" : "default"}
                 onClick={() => {
-                  downloadBlob(status.pdf, pdfFileName(job.file.name));
+                  downloadBlob(status.output, outputFileName(job.file.name, job.direction));
                 }}
               >
                 <DownloadIcon />
@@ -110,14 +114,16 @@ export const JobListItem = memo(
               <RotateCwIcon />
             </IconAction>
           ) : null}
-          <IconAction
-            label="Print exact copy (browser layout, Save as PDF)"
-            onClick={() => {
-              onPrint(job);
-            }}
-          >
-            <PrinterIcon />
-          </IconAction>
+          {isPdfOutput && onPrint !== undefined ? (
+            <IconAction
+              label="Print exact copy (browser layout, Save as PDF)"
+              onClick={() => {
+                onPrint(job);
+              }}
+            >
+              <PrinterIcon />
+            </IconAction>
+          ) : null}
           <IconAction
             label={status.kind === "converting" ? "Cancel and remove" : "Remove"}
             onClick={() => {

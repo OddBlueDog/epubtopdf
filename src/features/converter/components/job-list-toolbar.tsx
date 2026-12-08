@@ -3,10 +3,13 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { downloadBlob, zipPdfs } from "@/features/converter/lib/files";
+import type { ConversionDirection } from "@/core/conversion-direction";
+import { CONVERSION_DIRECTIONS } from "@/core/conversion-direction";
+import { downloadBlob, zipOutputs } from "@/features/converter/lib/files";
 import type { CompletedJob, ConversionJob, JobId } from "@/features/converter/model/job";
 
 type JobListToolbarProps = {
+  readonly direction: ConversionDirection;
   readonly jobs: readonly ConversionJob[];
   readonly completed: readonly CompletedJob[];
   readonly outdated: readonly CompletedJob[];
@@ -19,6 +22,7 @@ type JobListToolbarProps = {
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 export const JobListToolbar = ({
+  direction,
   jobs,
   completed,
   outdated,
@@ -31,11 +35,13 @@ export const JobListToolbar = ({
   const selectedCount = jobs.filter((job) => job.selected).length;
   const selectedReady = completed.filter((job) => job.selected);
   const allSelected = selectedCount === jobs.length;
+  const outputFormat = CONVERSION_DIRECTIONS[direction].outputFormat;
+  const zipName = direction === "epub-to-pdf" ? "converted-pdfs.zip" : "converted-epubs.zip";
 
   const downloadZip = async (): Promise<void> => {
     setZipping(true);
     try {
-      downloadBlob(await zipPdfs(selectedReady), "converted-pdfs.zip");
+      downloadBlob(await zipOutputs(selectedReady, direction), zipName);
     } finally {
       setZipping(false);
     }
@@ -91,7 +97,11 @@ export const JobListToolbar = ({
           onClick={() => void downloadZip()}
         >
           {zipping ? <LoaderCircleIcon className="animate-spin" /> : <FileArchiveIcon />}
-          Download {selectedReady.length > 0 ? plural(selectedReady.length, "PDF") : "PDFs"} as ZIP
+          Download{" "}
+          {selectedReady.length > 0
+            ? plural(selectedReady.length, outputFormat)
+            : `${outputFormat}s`}{" "}
+          as ZIP
         </Button>
       </div>
     </div>

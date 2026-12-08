@@ -1,22 +1,26 @@
 import { fc, test } from "@fast-check/vitest";
 import { describe, expect, it } from "vitest";
 
+import { DEFAULT_PDF_TO_EPUB_SETTINGS } from "@/core/pdf-to-epub-settings";
+import type { ConversionSettings } from "@/core/settings";
 import { DEFAULT_SETTINGS } from "@/core/settings";
+import { isPermanentFailure } from "@/features/converter/model/job";
 import type { QueueAction, QueueState } from "@/features/converter/model/queue-reducer";
-import { INITIAL_QUEUE, queueReducer } from "@/features/converter/model/queue-reducer";
+import { createInitialQueue, queueReducer } from "@/features/converter/model/queue-reducer";
 
 const file = (name: string): File => new File(["x"], name);
 
-const withJobs = (...ids: string[]): QueueState =>
-  queueReducer(INITIAL_QUEUE, {
+const withJobs = (...ids: string[]): QueueState<ConversionSettings> =>
+  queueReducer(createInitialQueue<ConversionSettings>(), {
     type: "add",
+    direction: "epub-to-pdf",
     jobs: ids.map((id) => ({ id, file: file(`${id}.epub`) })),
     settings: DEFAULT_SETTINGS,
   });
 
 const done = {
   kind: "done",
-  pdf: new Blob(),
+  output: new Blob(),
   settingsKey: "k",
   title: undefined,
   authors: [],
@@ -26,10 +30,26 @@ const done = {
 describe("queueReducer", () => {
   it("adds jobs queued and selected, preserving order", () => {
     const state = withJobs("a", "b");
-    expect(state.jobs.map((job) => [job.id, job.status.kind, job.selected])).toEqual([
-      ["a", "queued", true],
-      ["b", "queued", true],
-    ]);
+    expect(state.jobs.map((job) => [job.id, job.direction, job.status.kind, job.selected])).toEqual(
+      [
+        ["a", "epub-to-pdf", "queued", true],
+        ["b", "epub-to-pdf", "queued", true],
+      ],
+    );
+  });
+
+  it("works identically for pdf-to-epub settings", () => {
+    const state = queueReducer(createInitialQueue(), {
+      type: "add",
+      direction: "pdf-to-epub",
+      jobs: [{ id: "p1", file: file("thesis.pdf") }],
+      settings: DEFAULT_PDF_TO_EPUB_SETTINGS,
+    });
+    expect(state.jobs[0]).toMatchObject({
+      id: "p1",
+      direction: "pdf-to-epub",
+      status: { kind: "queued", settings: DEFAULT_PDF_TO_EPUB_SETTINGS },
+    });
   });
 
   it("walks a job through its lifecycle", () => {
@@ -63,7 +83,16 @@ describe("queueReducer", () => {
     expect(state.jobs[0]?.status).toMatchObject({ kind: "queued", settings: { marginMm: 3 } });
   });
 
-  const action: fc.Arbitrary<QueueAction> = fc.oneof(
+  it("classifies permanent EPUB and PDF failures accurately", () => {
+    expect(isPermanentFailure({ kind: "failed", code: "drm-protected", message: "" })).toBe(true);
+    expect(isPermanentFailure({ kind: "failed", code: "password-protected", message: "" })).toBe(
+      true,
+    );
+    expect(isPermanentFailure({ kind: "failed", code: "invalid-pdf", message: "" })).toBe(true);
+    expect(isPermanentFailure({ kind: "failed", code: "render-failed", message: "" })).toBe(false);
+  });
+
+  const action: fc.Arbitrary<QueueAction<ConversionSettings>> = fc.oneof(
     fc.record({
       type: fc.constant("select" as const),
       id: fc.constantFrom("a", "b", "c", "z"),
