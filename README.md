@@ -63,3 +63,7 @@ src/features/converter/   React UI: direction switcher, dual queues, settings, p
 `pnpm-workspace.yaml` enforces a 7-day minimum release age, publish-trust no-downgrade,
 no exotic transitive sources and explicit approval for install scripts. `pdfmake` carries a
 small reviewed patch (`patches/`) for justification spacing and layout-cache performance.
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`).
